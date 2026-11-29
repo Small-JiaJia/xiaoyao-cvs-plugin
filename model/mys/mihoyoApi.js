@@ -350,7 +350,9 @@ export default class miHoYoApi {
 		switch (type) {
 			case "bbs":
 				header = {
-					'Cookie': this.cookies,
+					// this.cookies 依赖 e.uid 从 yaml 查到记录；自动签到等流程的 e 只有 user_id 时
+					// 会拼出 Cookie: undefined，请求被当作未登录。这里退回调用方给的 e.cookie
+					'Cookie': this.cookies || this.e?.cookie || this.cookie,
 					"x-rpc-channel": "miyousheluodi",
 					"x-rpc-auto_test": true,
 					'x-rpc-device_id': DEVICE_ID,
