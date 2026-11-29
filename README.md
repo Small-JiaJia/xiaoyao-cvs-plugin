@@ -4,6 +4,10 @@ yunzai-bot 扩展插件，提供米游社签到、米游币、体力查询等功
 
 项目仅供学习交流使用，严禁用于任何商业用途和非法行为
 
+> **图鉴功能已拆分为独立插件。** 本仓库现在只管 stoken / ck 相关功能，`#xx图鉴` 请装
+> [ObservationPivot-Plugin](https://github.com/Small-JiaJia/ObservationPivot-Plugin)
+> （查询时实时读米游社观测枢，官方更新后自动跟上，不用等图库同步）。
+
 ## 介绍
 
 逍遥插件为 Yunzai-Bot 提供米游社相关功能支持。
@@ -45,6 +49,13 @@ git clone https://github.com/Small-JiaJia/xiaoyao-cvs-plugin.git ./plugins/xiaoy
 配合云崽使用：https://gitee.com/Le-niao/Yunzai-Bot
 
 配合喵崽使用：https://gitee.com/yoimiya-kokomi/Miao-Yunzai.git
+
+## 相关插件
+
+| 插件 | 说明 |
+| --- | --- |
+| [ObservationPivot-Plugin](https://github.com/Small-JiaJia/ObservationPivot-Plugin) | 原图鉴部分剥离出来的独立插件。实时读取米游社观测枢出图|
+| [miao-plugin](https://github.com/yoimiya-kokomi/miao-plugin) | 建议同时安装，图鉴插件会优先复用它的本地图标素材 |
 
 ## 命令说明
 

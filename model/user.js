@@ -633,7 +633,11 @@ export default class user {
                     let user_id = data.userId * 1;
                     let e = {
                         user_id,
-                        isTask: true
+                        isTask: true,
+                        // 必须带上 uid：miHoYoApi 靠 uid 从 yaml 查 → 拼 this.cookies，
+                        // BBS 签到请求头用的就是它。原先只在下面拼 e.cookie，
+                        // 一旦 uid 缺失，请求就会以 Cookie: undefined 发出
+                        uid: uuId
                     };
                     counts++;
                     e.cookie = `stuid=${data.stuid};stoken=${data.stoken};ltoken=${data.ltoken};`;
