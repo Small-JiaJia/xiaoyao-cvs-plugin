@@ -36,6 +36,7 @@
     "forumId": "34",
     "gids": 5,
     "name": "大别野",
+    "game": false,
     "url": "https://bbs.mihoyo.com/dby/",
     "otherName":["大别野"]
   },

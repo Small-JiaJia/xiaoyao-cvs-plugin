@@ -11,15 +11,19 @@ let Data = {
   /** 根据指定的path依次检查与创建目录 **/
   createDir(rootPath = "", path = "", includeFile = false) {
     let pathList = path.split("/")
-    let nowPath = rootPath
+    // rootPath 不一定带尾斜杠，缺了会拼成 dataxxxx/ 这种不存在的路径
+    let nowPath = rootPath && !rootPath.endsWith("/") ? rootPath + "/" : rootPath
     pathList.forEach((name, idx) => {
       name = name.trim()
-      if (!includeFile && idx <= pathList.length - 1) {
-        nowPath += name + "/"
-        if (name) {
-          if (!fs.existsSync(nowPath)) {
-            fs.mkdirSync(nowPath)
-          }
+      // includeFile 表示 path 的最后一段是文件名，别把它当目录建；
+      // 反过来写（!includeFile && ...）会让 includeFile=true 时一个目录都不建
+      if (includeFile && idx === pathList.length - 1) {
+        return
+      }
+      nowPath += name + "/"
+      if (name) {
+        if (!fs.existsSync(nowPath)) {
+          fs.mkdirSync(nowPath)
         }
       }
     })
@@ -72,16 +76,17 @@ let Data = {
       file = file + ".json"
     }
 
-    // 检查并创建目录
-    Data.createDir(path, true)
-    return fs.writeFileSync(`${path}/${file}`, JSON.stringify(data, null, space))
+    // path 是目录不是文件名，末段要建；root 也必须参与拼接，
+    // 否则文件会落到进程工作目录下（相对路径）而不是预期的 root 里
+    Data.createDir(root, path, false)
+    return fs.writeFileSync(`${root}/${path}/${file}`, JSON.stringify(data, null, space), "utf8")
   },
   async importModule(path, file, rootPath = _path) {
     if (!/\.js$/.test(file)) {
       file = file + ".js"
     }
-    // 检查并创建目录
-    Data.createDir(_path, path, true)
+    // path 是目录，最后一段也要建，故 includeFile 传 false
+    Data.createDir(_path, path, false)
     if (fs.existsSync(`${_path}/${path}/${file}`)) {
       let data = await import(`file://${_path}/${path}/${file}`)
       return data || {}

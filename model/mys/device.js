@@ -150,14 +150,28 @@ export default class DeviceStore {
 
     /**
      * 落盘
+     *
+     * 先写临时文件再改名，避免进程被打断时留下半截 JSON：
+     * 半截文件会让 read() 解析失败、退回重建，device_id 跟着变 —— 那正是要避免的「换机」。
      * @param {string} key 账号键
      * @param {object} data 设备信息
      */
     write(key, data) {
+        const file = this.file(key)
+        const json = JSON.stringify(data, null, 2)
+        const tmp = `${file}.tmp`
         try {
-            fs.writeFileSync(this.file(key), JSON.stringify(data, null, 2), 'utf8')
+            fs.writeFileSync(tmp, json, 'utf8')
+            fs.renameSync(tmp, file)
         } catch (err) {
-            Bot.logger.error(`[设备] 保存失败 ${this.file(key)}：${err.message}`)
+            // rename 在 Windows 上偶发被占用失败（杀软/编辑器），退回直接覆盖，
+            // 内容仍然是完整的，只是少了「不会留下半截文件」这层保护
+            try {
+                fs.writeFileSync(file, json, 'utf8')
+                if (fs.existsSync(tmp)) fs.unlinkSync(tmp)
+            } catch (err2) {
+                Bot.logger.error(`[设备] 保存失败 ${file}：${err2.message}`)
+            }
         }
     }
 }

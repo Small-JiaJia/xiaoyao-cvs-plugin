@@ -4,14 +4,16 @@ import User from "../model/user.js"
 import { Data } from "../components/index.js"
 const _path = process.cwd()
 let ForumData = Data.readJSON(`${_path}/plugins/xiaoyao-cvs-plugin/defSet/json`, "mys")
+// 游戏签到只认真正的游戏：大别野这类社区版块没有游戏内签到，不进这条指令
+const GameForums = lodash.filter(ForumData, v => v.game !== false)
 export const rule = {
   sign: {
-    reg: `^#*(${lodash.map(ForumData, v => v.otherName.join("|")).join("|")}|游戏)签到$`,
-    describe: "米社规则签到"
+    reg: `^#*(${lodash.map(GameForums, v => v.otherName.join("|")).join("|")}|游戏)签到$`,
+    describe: "游戏内每日签到"
   },
   bbsSign: {
     reg: "^#*(米游社|mys|社区)(原神|崩坏3|崩坏2|未定事件簿|大别野|崩坏星穹铁道|绝区零|全部)签到$",
-    describe: "米游社米游币签到（理论上会签到全部所以区分开了）"
+    describe: "米游社米游币签到（各版块共享进度，签一次即可）"
   },
   cloudSign: {
     reg: "^#*云原神签到$",
@@ -26,7 +28,7 @@ export const rule = {
     describe: "cookies获取帮助"
   },
   signTask: {
-    reg: "^#((米游币|云原神|米社(原神|崩坏3|崩坏2|未定事件簿)*))全部签到$",
+    reg: "^#((米游币|云原神|米社(原神|崩坏3|崩坏2|未定事件簿|崩坏星穹铁道|绝区零)*))全部签到$",
     describe: "米游币、云原神查询"
   }
 }
@@ -95,7 +97,7 @@ export async function bbsSign(e) {
   if (res.isOk && res?.data?.can_get_points !== 0) {
     let msg = e.msg.replace(/(米游社|mys|社区|签到|#)/g, "")
     let forumData = await user.getDataList(msg)
-    e.reply(`开始尝试${msg}社区签到预计${msg == "全部" ? "10-20" : "1-3"}分钟~`)
+    e.reply(`开始尝试${msg}社区签到，各版块进度共享，签一次即可，预计几秒完成~`)
     res = await user.getbbsSign(forumData)
   }
   await replyMsg(e, res.message)

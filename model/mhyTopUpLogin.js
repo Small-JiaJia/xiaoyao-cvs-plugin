@@ -105,8 +105,9 @@ export default class mysTopLogin {
         return {
             cookie: `ltoken=${ltoken || ''};ltuid=${uid};cookie_token=${cookieToken};account_id=${uid};`,
             stoken,
-            // 同一个 stoken 二次 exchange 会返回 -3001（token 已被消费），
-            // 把首次结果带出去给 bindStoken 复用
+            // stoken 是长期凭证，可以反复 exchange（#刷新ck 就靠它一次次重换），
+            // 这里把首次结果带出去，只是让 bindStoken 直接用同一份结果、不再多发一次请求；
+            // 手动发送 stoken 绑定时没有这一步，bindStoken 会自己换
             exchange: UserData
         }
     }
