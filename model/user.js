@@ -24,7 +24,7 @@ const nameData = ["原神", "崩坏3", "崩坏2", "未定事件簿"];
  *   2. 把游戏名（即 boards 中的 name 字段值，不是 key）加到此数组
  * 未在 mys.boards 中找到对应板块的游戏会被跳过并记录日志，不会中断绑定。
  */
-export const BIND_GAMES = [ "绝区零", "崩坏星穹铁道", "原神" ];
+export const BIND_GAMES = [ "原神", "崩坏星穹铁道", "绝区零", "崩坏3", "崩坏2", "未定事件簿" ];
 
 const yamlDataUrl = `${_path}/plugins/xiaoyao-cvs-plugin/data/yaml`;
 const cloudDataUrl = `${_path}/plugins/xiaoyao-cvs-plugin/data/yunToken/`
@@ -60,7 +60,7 @@ export default class user {
         Data.createDir("", this.yunPath, false)
         this.ForumData = Data.readJSON(`${_path}/plugins/xiaoyao-cvs-plugin/defSet/json`, "mys")
         this.configSign = gsCfg.getfileYaml(`${_path}/plugins/xiaoyao-cvs-plugin/config/`, "config");
-        this.configSign.signlist = this.configSign.signlist || "原神|崩坏3|崩坏2|未定事件簿".split("|")
+        this.configSign.signlist = this.configSign.signlist || "原神|崩坏3|崩坏2|未定事件簿|崩坏星穹铁道|绝区零".split("|")
         this.getToken = this.configSign.getToken || ''
         this.getyunToken(this.e)
     }
@@ -120,6 +120,10 @@ export default class user {
             await this.cookie(this.e)
         }
         for (let forum of forumData) {
+            // 大别野这类社区版块不是游戏，没有游戏内签到，跳过
+            if (forum.game === false) {
+                continue;
+            }
             if (!(this.configSign.signlist.includes(forum.name))) {
                 continue;
             }
@@ -165,6 +169,13 @@ export default class user {
                     item.upName = forum.name
                     res = await this.getData("isSign", data, false)
                     await utils.sleepAsync(500)
+                    // 活动关闭、或配置里的活动 id 已过期，都会返回这个码。
+                    // 日志里留一条，方便日后区分「真维护」和「活动换 id 了」
+                    if (res?.retcode === -500007) {
+                        Bot.logger.warn(`[签到]${forum.name} 返回 -500007（${res?.message || "维护中"}），跳过`)
+                        message += `${item.nickname}-${item.game_uid}：活动维护中，暂不可签到\n`
+                        continue
+                    }
                     item.total_sign_day = res?.data?.total_sign_day
                     if (res?.data?.is_sign) {
                         if (this.allSign) {
@@ -463,15 +474,9 @@ export default class user {
                 isSign: 0,
                 error: 0,
             },
-            // 大别野、绝区零：mys.json 里有这两个版块，签到指令也支持，
+            // 绝区零：mys.json 里有这个版块，签到指令也支持，
             // 缺少计数桶时 allSign[forum.name] 是 undefined，会在 multiSign 里直接抛错。
             // 这里只补桶、不放进 findModel，推送内容维持原样
-            "大别野": {
-                bindGame: 0,
-                sign: 0,
-                isSign: 0,
-                error: 0,
-            },
             "绝区零": {
                 bindGame: 0,
                 sign: 0,
@@ -764,12 +769,20 @@ export default class user {
     async getCookie(e) {
         let skuid, cookie, uid
         if (isV3) {
-            skuid = await gsCfg.getBingCookie(e.user_id); 
-            cookie = skuid?.ck;
-            uid = skuid?.item;
+            // v3 起米社 ck 存在 SQLite（MysUsers 表）里，旧的 data/MysCookie/*.yaml 不再生成，
+            // 继续先读文件会一直拿到空值，导致签到请求退回 stoken 拼的 Cookie（缺 cookie_token）
+            // 被接口判为未登录（-100）。这里改成先读内存里的 ck，文件只作兜底
+            if (e?.user?.mysUser?.ck) {
+                cookie = e.user.mysUser.ck
+                uid = e?.user?.getUid?.('gs')
+            } else {
+                skuid = await gsCfg.getBingCookie(e.user_id);
+                cookie = skuid?.ck;
+                uid = skuid?.item;
+            }
             if (!uid && e?.user?.getUid) {
                 uid = e?.user?.getUid('gs')
-                cookie = e?.user?.mysUser?.ck
+                cookie = cookie || e?.user?.mysUser?.ck
             }
             // if (!uid && e.user) { //获取uid为空时进行后续处理获取 (临时处理方式后续会进行解耦以避免这种情况。。待咕中.)s
             // }

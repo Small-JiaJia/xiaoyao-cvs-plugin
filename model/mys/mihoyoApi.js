@@ -341,6 +341,15 @@ export default class miHoYoApi {
 		if (query) url += `?${query}`
 		if (body) body = JSON.stringify(body)
 		let headers = this.getHeaders(board, types, sign, body, query)
+		// 绝区零的签到活动挂在 act-nap-api 上，Host/Origin/Referer 必须跟着实际域名走。
+		// 按最终 URL 判断而不是按版块：同版块的 binding 查询仍走 api-takumi，
+		// 一起改 Host 会被服务端拒绝（410）
+		if (new URL(url).host === 'act-nap-api.mihoyo.com') {
+			headers.Host = 'act-nap-api.mihoyo.com'
+			headers.Origin = 'https://act.mihoyo.com'
+			headers.Referer = 'https://act.mihoyo.com/'
+			headers['x-rpc-signgame'] = 'zzz'
+		}
 		// getLtoken 等接口需要把调用方传入的 cookie 字符串注入到 Cookie 头
 		if ((type === 'getLtoken' || type === 'bbsGetCookie') && data.cookies) {
 			headers.Cookie = data.cookies.replace(/&/g, ';')
@@ -397,6 +406,11 @@ export default class miHoYoApi {
 				if(board.key === "genshin"){
           header["x-rpc-signgame"]="hk4e"
         }
+				// 绝区零签到接口在 act-nap-api 上，Host/Origin/Referer 都要跟着换，
+				// 沿用 takumi 那套会被当成跨域请求。
+				// 注意：这里不能按 board.key 判断——同一个版块的 binding 角色查询仍走
+				// api-takumi，跟着改 Host 会被服务端判成 Host 与域名不符（410 Gone）。
+				// Host 的修正在 getUrl 里按最终 URL 的域名统一处理，signgame 也一并移过去
 				if (this.isOs) {
 					let os_Header = {
 						app_version: '2.9.0',

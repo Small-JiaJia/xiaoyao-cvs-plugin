@@ -109,7 +109,14 @@ export async function bindSkCK(e, res) {
       await bingCookie(e)
     }
   } catch (err) {
-    Bot.logger.error(`[扫码登录] 写入 genshin Cookie 失败：${err.message}`)
+    // 新账号首次绑定时，addMysUser 与 bing 收尾的两次写库几乎同时发出，
+    // 两条都走 INSERT，后到的那条撞主键。此时数据其实已经完整落库，
+    // 唯一约束错误只说明「这次重复插入被拒」，不能当成绑定失败上报。
+    if (err?.name === "SequelizeUniqueConstraintError" && await hasBoundRecord(e)) {
+      Bot.logger.mark(`[扫码登录] genshin 记录重复写入已去重 qq:${e.user_id}`)
+    } else {
+      Bot.logger.error(`[扫码登录] 写入 genshin Cookie 失败：${err.message}`)
+    }
   }
   // #体力 等 ji-plugin 功能直接读 data/yaml/{qq}.yaml 里的 sk，不读数据库。
   // 放在 bing 之后：此时数据库里已有角色 uid，接口查询失败时可以兜底，
@@ -129,6 +136,20 @@ export async function bindSkCK(e, res) {
   // 提前告知比让用户自己排查更好；exchange 是一次性的，只能重扫
   if (!ltoken && (e.bindDone || saved > 0)) {
     await e.reply("提示：本次未换到 ltoken，#体力/#签到 可能不可用，建议重新【#扫码绑定】")
+  }
+}
+
+/** 判断 genshin 的 Users 记录里是否已经写入了绑定信息 */
+async function hasBoundRecord(e) {
+  try {
+    const UserDB = (await import(`file://${_path}/plugins/genshin/model/db/UserDB.js`)).default
+    let id = String(e.originalUserId || e.user_id)
+    const mainId = await redis.get(`Yz:NoteUser:mainId:${e.user_id}`)
+    if (mainId) id = mainId
+    const row = await UserDB.findByPk(id)
+    return !!row?.ltuids
+  } catch {
+    return false
   }
 }
 

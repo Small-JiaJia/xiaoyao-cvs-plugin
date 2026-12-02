@@ -17,6 +17,8 @@ const os_web_api = "https://api-os-takumi.mihoyo.com"
 const os_hk4_api = "https://hk4e-api-os.hoyoverse.com"
 const hk4_api = "https://hk4e-api.mihoyo.com"
 const hk4_sdk = "https://hk4e-sdk.mihoyo.com"
+// 绝区零的签到走独立域名，路径也要多一层 /zzz，不能套 api-takumi 那套
+const nap_api = "https://act-nap-api.mihoyo.com"
 // bbs-api.mihoyo.com 已废弃，新版 App（2.118+）走 miyoushe 域
 const bbs_api = "https://bbs-api.miyoushe.com"
 const cloud_api = "https://api-cloudgame.mihoyo.com"
@@ -32,7 +34,9 @@ const boards = {
     forumid: 1,
     key: "honkai3rd",
     biz: "bh3_cn",
-    actid: "e202207181446311",
+    // 崩坏3 的签到活动换过 id。旧 id（e202207181446311）仍能取到奖励表，
+    // 但 info/sign 固定返回 -500007「签到功能维护中」，看着像官方关停，其实是 id 过期
+    actid: "e202306201626331",
     name: "崩坏3",
     url: "https://bbs.mihoyo.com/bh3/",
     signUrl(data, type, api) {
@@ -242,16 +246,46 @@ const boards = {
   },
   zzz: {
     forumid: 57,
+    key: "zzz",
     name: "绝区零",
     biz: "nap_cn",
     osbiz: "nap_global",
+    // 绝区零每日签到活动的 act_id（国服）。与其它游戏不同，它的接口在 nap_api 上，
+    // 路径固定带一层 /zzz，请求头还要 x-rpc-signgame: zzz
+    actid: "e202406242138391",
     url: "https://bbs.mihoyo.com/zzz/",
-    signUrl(data, type, api) { // 预留方法方便后续迭代
+    signUrl(data, type, api) {
       let dataUrl = {}
+      switch (type) {
+        case "isSign":
+          dataUrl = {
+            url: `${nap_api}/event/luna/zzz/info`,
+            query: `lang=zh-cn&region=${data.region}&act_id=${this.actid}&uid=${data.game_uid}`
+          }
+          break
+        case "sign":
+          dataUrl = {
+            url: `${nap_api}/event/luna/zzz/sign`,
+            body: {
+              lang: "zh-cn",
+              region: data.region,
+              act_id: this.actid,
+              uid: data.game_uid
+            }
+          }
+          break
+        case "home":
+          dataUrl = {
+            url: `${nap_api}/event/luna/zzz/home`,
+            query: `lang=zh-cn&act_id=${this.actid}`
+          }
+          break
+      }
+      dataUrl.types = "sign"
       return dataUrl
     },
     getReferer() {
-      return ""
+      return `https://act.mihoyo.com/`
     }
   }
 }
@@ -270,6 +304,7 @@ export default {
   app_id,
   hk4_api,
   hk4_sdk,
+  nap_api,
   bbs_api,
   publicKey,
   pass_api,
