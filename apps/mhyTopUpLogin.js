@@ -83,7 +83,8 @@ export async function bindSkCK(e, res) {
   // 即使 bindStoken 里的 exchange 异常，后续查角色也有 Cookie 可用
   e.ck = res?.cookie
   e.cookie = res?.cookie
-  // 扫码时已经 exchange 过一次，复用结果，避免二次 exchange 触发 -3001
+  // 扫码时已经换过一次，把这份结果带进 bindStoken 直接复用，省掉一次重复请求
+  // （stoken 本身可反复 exchange，这里不是怕 -3001）
   e.exData = res?.exchange
   // 角色查询失败的提示延迟到 saveSkYaml 之后统一给，避免「提示绑定失败、其实已写入」
   e.quietBind = true

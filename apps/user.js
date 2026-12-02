@@ -270,8 +270,9 @@ export async function bindStoken(e, uid = '') {
 	e.region = getServer(e.uid)
 	e.cks = msg.replace(/;/g, '&').replace(/stuid/, "uid")
 	e.sk = await utils.getCookieMap(msg)
-	// 扫码流程在 GetQrCode 里已经 exchange 过，同一个 stoken 再换一次会返回 -3001（token 已消费），
-	// 有缓存就复用；手动发送 stoken 绑定时 e.exData 为空，照常请求
+	// 扫码流程已经换过一次，e.exData 里带着那份结果，直接用、不再重复请求
+	// （stoken 可反复 exchange，#刷新ck 就是这么干的；这里复用不是为了绕开 -3001）
+	// 手动发送 stoken 绑定时 e.exData 为空，照常请求
 	let res = e.exData || await user.getData("exchange", { token: e.sk?.get('stoken'), mid: e.sk?.get('mid') }, false)
 	// 手动绑定只会换到 cookie_token(dst=4)，v2 stoken 又不能用 getLTokenBySToken 补，
 	// 这里再用 dst=2 换一次 ltoken；不补的话 #体力/#签到 会固定 -100

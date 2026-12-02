@@ -463,6 +463,21 @@ export default class user {
                 isSign: 0,
                 error: 0,
             },
+            // 大别野、绝区零：mys.json 里有这两个版块，签到指令也支持，
+            // 缺少计数桶时 allSign[forum.name] 是 undefined，会在 multiSign 里直接抛错。
+            // 这里只补桶、不放进 findModel，推送内容维持原样
+            "大别野": {
+                bindGame: 0,
+                sign: 0,
+                isSign: 0,
+                error: 0,
+            },
+            "绝区零": {
+                bindGame: 0,
+                sign: 0,
+                isSign: 0,
+                error: 0,
+            },
             sendReply() {
                 let msg = ""
                 for (let item of this.findModel) {
