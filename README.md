@@ -95,5 +95,8 @@ pnpm install -P
 
 ## 致谢
 
-| [xiaoyao-cvs-plugin](https://github.com/Ctrlcvs/xiaoyao-cvs-plugin) | 原项目作者 [@ctrlcvs](https://github.com/Ctrlcvs)| 
-| [xiaoyao-cvs-plugin](https://gitee.com/qsyhh/xiaoyao-cvs-plugin) | 热心二改作者 [@qsyhh](https://gitee.com/qsyhh)| 
+| 项目 | 说明 |
+| --- | --- |
+| [xiaoyao-cvs-plugin](https://github.com/Ctrlcvs/xiaoyao-cvs-plugin) | 原项目作者 [@ctrlcvs](https://github.com/Ctrlcvs) |
+| [xiaoyao-cvs-plugin](https://gitee.com/qsyhh/xiaoyao-cvs-plugin) | 热心二改作者 [@qsyhh](https://gitee.com/qsyhh) |
+| [xhh-TL](https://github.com/cchanlan/xhh-TL) | 社区签到校验问题的排查思路参考自该项目，作者 [@cchanlan](https://github.com/cchanlan) |
