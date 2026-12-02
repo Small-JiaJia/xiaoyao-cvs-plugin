@@ -12,7 +12,8 @@ const os_web_api = "https://api-os-takumi.mihoyo.com"
 const os_hk4_api = "https://hk4e-api-os.hoyoverse.com"
 const hk4_api = "https://hk4e-api.mihoyo.com"
 const hk4_sdk = "https://hk4e-sdk.mihoyo.com"
-const bbs_api = "https://bbs-api.mihoyo.com"
+// bbs-api.mihoyo.com 已废弃，新版 App（2.118+）走 miyoushe 域
+const bbs_api = "https://bbs-api.miyoushe.com"
 const cloud_api = "https://api-cloudgame.mihoyo.com"
 const pass_api = "https://passport-api.mihoyo.com"
 const app_id = 2// 崩三 1 未 2 原 4 崩二 7 铁 8 绝 12

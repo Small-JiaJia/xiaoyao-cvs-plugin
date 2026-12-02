@@ -12,6 +12,9 @@ yunzai-bot 扩展插件，提供米游社签到、米游币、体力查询等功
 
 逍遥插件为 Yunzai-Bot 提供米游社相关功能支持。
 
+## 先看这里：
+> 本插件由 AI 辅助编写，不保证所有 Yunzai 版本 100% 能用，遇到问题自己喂 AI 帮你解决。
+
 ## 本地修改说明
 
 > 本 fork 在原版基础上修复了 **米游社 stoken 升级为 v2 格式后 `#扫码登录` 失败** 的问题。
@@ -42,6 +45,7 @@ yunzai-bot 扩展插件，提供米游社签到、米游币、体力查询等功
 使用 github：
 ```
 git clone https://github.com/Small-JiaJia/xiaoyao-cvs-plugin.git ./plugins/xiaoyao-cvs-plugin/
+pnpm install -P
 ```
 
 ## 使用说明
