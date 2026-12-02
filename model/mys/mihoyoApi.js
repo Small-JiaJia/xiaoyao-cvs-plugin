@@ -13,10 +13,11 @@ import {
 import fetch from "node-fetch"
 import mys from "./mysTool.js"
 import crypto from "crypto";
+import DeviceStore from './device.js';
 const _path = process.cwd();
-const DEVICE_ID = utils.randomString(32).toUpperCase();
-const DEVICE_NAME = utils.randomString(_.random(1, 10));
 const yamlDataUrl = `${_path}/plugins/xiaoyao-cvs-plugin/data/yaml`;
+// 设备信息按米游社账号（ltuid）落盘，见 device.js
+const deviceStore = new DeviceStore(`${_path}/plugins/xiaoyao-cvs-plugin/data/device`);
 let HttpsProxyAgent = ''
 // 米游社的版块
 
@@ -56,6 +57,10 @@ export default class miHoYoApi {
 				}
 				this.e.cookies = this.cookies
 			}
+			// 设备信息按米游社账号（ltuid）取，不是按 qq 也不是全局常量。
+			// 同一账号的签到、查角色、换 authkey 都走同一台「设备」，
+			// 避免同一份凭据在不同设备间跳来跳去被判定为异常。
+			this.deviceInfo = deviceStore.get(this.resolveLtuid(data))
 		}
 		Data.createDir("", yamlDataUrl, false);
 	}
@@ -66,6 +71,29 @@ export default class miHoYoApi {
 				return mys.boards[item]
 			}
 		}
+	}
+
+	/**
+	 * 从 yaml 记录里取米游社账号标识（ltuid / stuid），作为设备信息的归属键
+	 * @param {object} data getStoken 的返回
+	 * @returns {string|undefined}
+	 */
+	resolveLtuid(data) {
+		const fromYaml = data?.stuid
+		if (fromYaml) return String(fromYaml)
+		const map = this.cookies ? String(this.cookies) : ''
+		const hit = /(?:stuid|ltuid)=(\d+)/.exec(map)
+		if (hit) return hit[1]
+		// 没有 stoken 时退回 ck 里的账号标识，至少保证同一账号用同一台设备
+		const ckHit = /(?:ltuid|account_id)=(\d+)/.exec(String(this.cookie || ''))
+		if (ckHit) return ckHit[1]
+		return undefined
+	}
+
+	/** 取设备信息，构造函数没走到时兜底 */
+	getDevice() {
+		if (!this.deviceInfo) this.deviceInfo = deviceStore.get(undefined)
+		return this.deviceInfo
 	}
 
 	async getData(type, data = {}) {
@@ -347,6 +375,8 @@ export default class miHoYoApi {
 	// 签到的 headers
 	getHeaders(board, type = "bbs", sign, body = {}, query = '') {
 		let header = {};
+		// 设备信息按账号取一次，各分支共用同一份，避免同一请求内出现两台设备
+		const dev = this.getDevice()
 		switch (type) {
 			case "bbs":
 				header = {
@@ -355,24 +385,24 @@ export default class miHoYoApi {
 					'Cookie': this.cookies || this.e?.cookie || this.cookie,
 					"x-rpc-channel": "miyousheluodi",
 					"x-rpc-auto_test": true,
-					'x-rpc-device_id': DEVICE_ID,
+					'x-rpc-device_id': dev.device_id,
 					'x-rpc-app_version': mys.APP_VERSION,
-					"x-rpc-device_model": "Mi 10",
-					'x-rpc-device_name': DEVICE_NAME,
+					"x-rpc-device_model": dev.device_model,
+					'x-rpc-device_name': dev.device_name,
 					'x-rpc-client_type': '2', // 1 - iOS, 2 - Android, 4 - Web
 					'DS': (sign ? this.getDs2("", JSON.stringify({
 						gids: board.forumid * 1
 					}), mys.salt2) : this.getDs(mys.salt)),
 					"Referer": "https://app.mihoyo.com",
 					"x-rpc-sys_version": "12",
-					"Host": "bbs-api.mihoyo.com",
+					"Host": new URL(mys.bbs_api).host,
 					"User-Agent": "okhttp/4.8.0",
 				}
 				break;
 			case "sign":
 				header = {
 					'accept-language': 'zh-CN,zh;q=0.9,ja-JP;q=0.8,ja;q=0.7,en-US;q=0.6,en;q=0.5',
-					'x-rpc-device_id': DEVICE_ID,
+					'x-rpc-device_id': dev.device_id,
 					'User-Agent': `Mozilla/5.0 (iPhone; CPU iPhone OS 14_0_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) miHoYoBBS/${mys.APP_VERSION}`,
 					Referer: board.getReferer(),
 					Host: 'api-takumi.mihoyo.com',
@@ -440,9 +470,9 @@ export default class miHoYoApi {
 					DS: this.getDs(this.isOs ? mys.osSalt : mys.saltWeb),
 					'x-rpc-sys_version': '12',
 					'x-rpc-channel': 'mihoyo',
-					'x-rpc-device_id': DEVICE_ID,
-					'x-rpc-device_name': DEVICE_NAME,
-					'x-rpc-device_model': 'Mi 10',
+					'x-rpc-device_id': dev.device_id,
+					'x-rpc-device_name': dev.device_name,
+					'x-rpc-device_model': dev.device_model,
 					Host: 'api-takumi.mihoyo.com'
 				}
 				if (this.isOs) {
@@ -475,11 +505,15 @@ export default class miHoYoApi {
 				break;
 			case "pass":
 				header = {
-					'x-rpc-device_id': DEVICE_ID,
+					'x-rpc-device_id': dev.device_id,
 					'x-rpc-app_id': "bll8iq97cem8",
-					'x-rpc-device_name': DEVICE_NAME,
+					'x-rpc-device_name': dev.device_name,
+					// 服务端下发的设备指纹，本地算不出来；实测登录类接口不校验它
+					// （随便填、甚至不传都放行），固定一个值即可，不必按账号区分
 					"x-rpc-device_fp": "38d7ee0e96649",
-					"x-rpc-device_model": utils.randomString(16),
+					// 型号必须是固定值：原先每次请求都 randomString(16)，
+					// 同一台设备一会儿报一个型号，正是风控眼里的异常
+					"x-rpc-device_model": dev.device_model,
 					'x-rpc-app_version': mys.APP_VERSION,
 					'x-rpc-game_biz': 'bbs_cn',
 					"x-rpc-sys_version": "11",

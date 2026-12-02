@@ -31,6 +31,26 @@ const cloudDataUrl = `${_path}/plugins/xiaoyao-cvs-plugin/data/yunToken/`
 let bbsTask = false;
 let cloudTask = false;
 let mysTask = false;
+
+/**
+ * 米游社错误码分档
+ *
+ * 只区分「凭据失效」「风控」「限额」「其他」四档，关键是要把后三档和 cookie 失效分开：
+ * - cookie：只有 -100，才允许清理本地 stoken
+ * - risk：1034 等验证码/风控，走验证码流程，不能当成 cookie 失效
+ * - limit：10101 查询次数达上限，重试和换凭据都没用，更不能删 sk
+ * - unknown：原样把 retcode 带给用户
+ */
+const RISK_CODES = [1034, 5003, 10035, 10041]
+const LIMIT_CODES = [10101, 10102]
+
+function failKind(retcode) {
+    if (retcode === -100) return 'cookie'
+    if (RISK_CODES.includes(retcode)) return 'risk'
+    if (LIMIT_CODES.includes(retcode)) return 'limit'
+    return 'unknown'
+}
+
 /** 配置文件 */
 export default class user {
     constructor(e) {
@@ -108,12 +128,26 @@ export default class user {
                 message += `**${forum.name}**\n`
                 res = await this.getData("userGameInfo", forum, false)
                 await utils.sleepAsync(3000) //等几毫秒免得请求太频繁了
-                if (res.retcode === -100) {
+                if (res?.retcode === -100) {
                     message = `用户：${this.e.user_id}：cookie失效`
                     return {
                         message,
                         upData
                     };
+                }
+                // 限额是账号级的，后续游戏也一样查不出来，直接告诉用户，
+                // 不要落到下面的「未绑定」分支误报
+                if (failKind(res?.retcode) === 'limit') {
+                    message += `签到: 米游社今日查询次数已达上限，请明天再试\n`;
+                    return {
+                        message,
+                        upData
+                    };
+                }
+                // 网络抖动（res 为 false）或其它 retcode 时没有 data，别误报成「未绑定」
+                if (!res?.data && res?.retcode !== 0) {
+                    message += `签到: 米游社接口异常（retcode:${res?.retcode ?? "-"}），本次跳过\n`;
+                    continue;
                 }
                 if (res?.data?.list?.length === 0 || !res?.data?.list) {
                     message += `签到: 未绑定${forum.name}信息\n`;
@@ -257,11 +291,14 @@ export default class user {
         if (!res?.data) {
             let retcode = res?.retcode
             res = res || {}
-            if (retcode === -100) {
+            // 只有 -100 才清理本地 sk；限额和风控都不动凭据
+            if (failKind(retcode) === 'cookie') {
                 // 明确「登录失效」才清理本地 sk；网络超时等异常（res 为 false）不能删，
                 // 否则一次抖动就会把用户已绑定的 stoken 清掉
                 res.message = `登录Stoken失效请重新获取cookies或stoken保存~`;
                 await this.delSytk(yamlDataUrl, this.e, "stoken", true)
+            } else if (failKind(retcode) === 'limit') {
+                res.message = `米游社今日查询次数已达上限，请明天再试（不影响已绑定的 stoken）`
             } else {
                 res.message = `米游社接口异常（retcode:${retcode ?? "-"}），请稍后重试~`
             }
@@ -907,6 +944,7 @@ export default class user {
                 return `ck:${this.e.cookie ? "有" : "无"} ltoken:${lt ? "有(" + lt.length + ")" : "空"} stoken:${tk ? "有(" + tk.length + ")" : "空"} ltuid:${map.get("ltuid") || "-"}`
             }
             // 遍历 BIND_GAMES 中配置的游戏，逐个查询该账号下的角色
+            let limited = false
             const queryRoles = async () => {
                 let arr = []
                 for (let item of BIND_GAMES) {
@@ -920,6 +958,11 @@ export default class user {
                     let result = await this.getData("userGameInfo", board, false)
                     if (result?.retcode != 0) {
                         Bot.logger.error(`[stoken绑定] 查询${item}角色失败 retcode:${result?.retcode}(${result?.message || ""}) biz:${board?.biz} ${await ckDesc()}`)
+                        // 查询次数到上限时，换游戏再查也不会成功，别把额度耗光
+                        if (failKind(result?.retcode) === 'limit') {
+                            limited = true
+                            break
+                        }
                         continue;
                     }
                     arr.push(...(result?.data?.list || []))
@@ -936,12 +979,21 @@ export default class user {
                 }
                 list = await queryRoles()
                 if (list.length) break
+                // 限额不会因为等几秒就恢复，继续重试只是白等
+                if (limited) {
+                    Bot.logger.warn(`[stoken绑定] 米游社今日查询次数已达上限，停止重试`)
+                    break
+                }
             }
             if (list.length == 0) {
                 Bot.logger.error(`[stoken绑定] 未获取到任何游戏角色，绑定中止 ${await ckDesc()}`)
                 // 扫码流程由 bindSkCK 统一给结果提示（它还会用数据库兜底再写一次 sk），
                 // 这里静默返回，避免出现「提示绑定失败、实际已写入」的自相矛盾
-                if (!this.e.quietBind) this.e.reply("未查询到游戏角色，绑定失败。请确认账号下已有角色后重新扫码~")
+                if (!this.e.quietBind) {
+                    this.e.reply(limited
+                        ? "米游社今日查询次数已达上限，暂时确认不了账号下的角色，请明天再试~"
+                        : "未查询到游戏角色，绑定失败。请确认账号下已有角色后重新扫码~")
+                }
                 return false;
             }
             // 标记本次绑定已经成功写入，供 bindSkCK 判断是否还要提示失败
