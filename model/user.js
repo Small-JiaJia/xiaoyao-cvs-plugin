@@ -254,7 +254,12 @@ export default class user {
     }
 
     async docHelp(type) {
-        return this.configSign[type.includes("云") ? "cloudDoc" : "cookiesDoc"]
+        // 米游社绑定已改成扫码，旧的手动抓 cookie 教程不再适用
+        if (!type.includes("云")) {
+            return "绑定米游社直接发送【#扫码绑定】即可，扫码后自动写入，不用手动抓 cookie~\n换号也是同一条指令，扫完覆盖旧账号"
+        }
+        // cloudDoc 原作者提供的那篇已失效，配置里留空时给一句提示，别把 undefined 发出去
+        return this.configSign.cloudDoc || "教程文档暂未配置，可查看插件 README 或联系主人补充~"
     }
 
     async cloudSign() {
