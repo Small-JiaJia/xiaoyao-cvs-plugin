@@ -177,7 +177,8 @@ export default class miHoYoApi {
 			bbsSign: { //bbs讨论区签到
 				url: `${mys.bbs_api}/apihub/app/api/signIn`,
 				body: {
-					gids: data.forumId * 1
+					// 必须是「游戏 id」不是「版块 id」：原神版块 id 26，但签到要传 gids=2
+					gids: data.gids * 1
 				},
 				sign: true,
 				types: 'bbs'
@@ -209,29 +210,8 @@ export default class miHoYoApi {
 				url: `${mys.bbs_api}/user/api/getUserBusinesses`,
 				query: `uid={}` //????
 			},
-			bbsPostList: { //bbs讨论区签到
-				url: `${mys.bbs_api}/post/api/getForumPostList`,
-				query: `forum_id=${data.forumId}&is_good=false&is_hot=false&page_size=20&sort_type=1`,
-				types: 'bbs'
-			},
-			bbsPostFull: { //bbs讨论区签到
-				url: `${mys.bbs_api}/post/api/getPostFull`,
-				query: `post_id=${data.postId}`,
-				types: 'bbs'
-			},
-			bbsShareConf: { //bbs讨论区签到
-				url: `${mys.bbs_api}/apihub/api/getShareConf`,
-				query: `entity_id=${data.postId}&entity_type=1`,
-				types: 'bbs'
-			},
-			bbsVotePost: { //bbs讨论区签到
-				url: `${mys.bbs_api}/apihub/sapi/upvotePost`,
-				body: {
-					"post_id": data.postId,
-					"is_cancel": false
-				},
-				types: 'bbs'
-			},
+			// bbsPostList / bbsPostFull / bbsVotePost / bbsShareConf 已移除：
+			// 浏览帖子、点赞、分享不再产出米游币，对应流程已从 getbbsSign 中删除
 			exchange: {
 				url: `${mys.pass_api}/account/ma-cn-session/app/exchange`,
 				body: {
@@ -390,9 +370,9 @@ export default class miHoYoApi {
 					"x-rpc-device_model": dev.device_model,
 					'x-rpc-device_name': dev.device_name,
 					'x-rpc-client_type': '2', // 1 - iOS, 2 - Android, 4 - Web
-					'DS': (sign ? this.getDs2("", JSON.stringify({
-						gids: board.forumid * 1
-					}), mys.salt2) : this.getDs(mys.salt)),
+					// DS2 必须对「实际发出的 body」签名。原先按 board.forumid 现拼一份，
+					// 一旦两者不一致（比如改了 body 却忘了这里）就固定 -10001，且极难查。
+					'DS': (sign ? this.getDs2(query, body, mys.salt2) : this.getDs(mys.salt)),
 					"Referer": "https://app.mihoyo.com",
 					"x-rpc-sys_version": "12",
 					"Host": new URL(mys.bbs_api).host,

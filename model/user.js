@@ -321,92 +321,48 @@ export default class user {
                     message: `签到任务已完成，无需重复签到`
                 }
             }
-            for (let forum of forumData) {
-                let trueDetail = 0;
-                let Vote = 0;
-                let Share = 0;
-                let sumcount = 0;
-                message += `\n**${forum.name}**\n`
-                res = await this.getData("bbsSign", forum, false)
-                if (res?.retcode == -100) {
-                    return {
-                        message: '登录失效'
-                    }
+            // 米游币任务已改为各版块共享进度：任意版块签一次即可拿满当日奖励，
+            // 不再需要遍历全部版块（原先 7 个版块跑完要好几分钟，也更容易撞风控）
+            const forum = forumData?.[0]
+            if (!forum) {
+                return {
+                    message: `未找到可签到的版块`
                 }
-                if (res?.retcode == 1034) {
-                    challenge = await this.bbsGeetest()
-                    if (challenge) {
-                        forum["headers"] = {
-                            "x-rpc-challenge": challenge
-                        }
-                        res = await this.getData("bbsSign", forum, false)
-                        if (res?.retcode == 1034) {
-                            message += `社区签到: 验证码失败\n`;
-                        } else {
-                            message += `社区签到: 验证码成功\n`;
-                        }
-                    } else {
+            }
+            message += `\n**${forum.name}**\n`
+            res = await this.getData("bbsSign", forum, false)
+            if (res?.retcode == -100) {
+                return {
+                    message: '登录失效'
+                }
+            }
+            // -10001 是签名被服务端拒（DS 盐与版本不配套），跟 stoken 无关，
+            // 不能按「登录失效」处理，否则会把好账号的凭据误清
+            if (res?.retcode == -10001) {
+                Bot.logger.error(`[米游币签到] ${this.e.user_id}:${this.e.uid} 社区签到签名被拒 retcode:-10001`);
+                return {
+                    message: `${message}社区签到: 米游社接口校验已变更，签到暂不可用（-10001），等插件更新\n`
+                }
+            }
+            if (res?.retcode == 1034) {
+                challenge = await this.bbsGeetest()
+                if (challenge) {
+                    forum["headers"] = {
+                        "x-rpc-challenge": challenge
+                    }
+                    res = await this.getData("bbsSign", forum, false)
+                    if (res?.retcode == 1034) {
                         message += `社区签到: 验证码失败\n`;
+                    } else {
+                        message += `社区签到: 验证码成功\n`;
                     }
                 } else {
-                    message += `社区签到: ${res.message}\n`;
+                    message += `社区签到: 验证码失败\n`;
                 }
-                Bot.logger.mark(`${this.e.user_id}:${this.e.uid}:${forum.name} 社区签到结果: [${res.message}]`);
-                res = await this.getData("bbsPostList", forum, false)
-                sumcount++;
-                let postList = res.data.list;
-                let postId
-                for (let post of postList) {
-                    post = post.post;
-                    postId = post['post_id']
-                    res = await this.getData("bbsPostFull", {
-                        postId
-                    }, false)
-                    if (res?.message && res?.retcode == 0) {
-                        trueDetail++;
-                    }
-                    if (res?.retcode == 1034) {
-                        challenge = await this.bbsGeetest()
-                        if (challenge) {
-                            let data = {
-                                postId,
-                                headers: {
-                                    "x-rpc-challenge": challenge,
-                                }
-                            }
-                            await this.getData("bbsPostFull", data, false)
-                        }
-                    }
-                    res = await this.getData("bbsVotePost", {
-                        postId
-                    }, false)
-                    if (res?.message && res?.retcode == 0) {
-                        Vote++;
-                    }
-                    if (res?.retcode == 1034) {
-                        challenge = await this.bbsGeetest()
-                        if (challenge) {
-                            let data = {
-                                postId,
-                                headers: {
-                                    "x-rpc-challenge": challenge,
-                                }
-                            }
-                            await this.getData("bbsVotePost", data, false)
-                        }
-                    }
-                    await utils.randomSleepAsync(2);
-                }
-                res = await this.getData("bbsShareConf", {
-                    postId
-                }, false)
-                if (res?.message && res?.retcode == 0) {
-                    Share++;
-                }
-                message += `共读取帖子记录${20 * sumcount}\n浏览：${trueDetail}  点赞：${Vote}  分享：${Share}\n`;
-                Bot.logger.mark(`\n用户${this.e.user_id}:\n${message}`)
-                await utils.randomSleepAsync(3);
+            } else {
+                message += `社区签到: ${res?.message ?? "无响应"}\n`;
             }
+            Bot.logger.mark(`${this.e.user_id}:${this.e.uid}:${forum.name} 社区签到结果: [${res?.message}]`);
         } catch (ex) {
             Bot.logger.error(`出问题了：${ex}`);
             message += `${this.e.user_id}获取米游币异常`;
@@ -641,7 +597,8 @@ export default class user {
             return false
         }
         let tips = ['开始米游币签到任务']
-        let time = userIdList.length * 100 + 5
+        // 现在只做社区签到（每板块约 3 秒），不再有浏览/点赞/分享的长时间循环
+        let time = userIdList.length * 30 + 5
         let finishTime = moment().add(time, 's').format('MM-DD HH:mm:ss')
         tips.push(`\n签到用户：${userIdList.length}个`)
         tips.push(`\n预计需要：${this.countTime(time)}`)

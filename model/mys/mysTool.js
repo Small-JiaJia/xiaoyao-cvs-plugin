@@ -1,7 +1,12 @@
-const APP_VERSION = "2.70.1"
+// 米游社 App 版本号，跟着官方 APK 走。2.119.2 实测：原有 DS 盐未轮换，
+// 旧盐 + 新版本号请求 createQRLogin / getGameList 均 retcode=0，可直接提升
+const APP_VERSION = "2.119.2"
 const mhyVersion = "2.11.1"
 const salt = "S9Hrn38d2b55PamfIR9BNA3Tx9sQTOem" // k2
-const salt2 = "LyD1rXqMv2GJhnwdvCBjFOKGiKuLY3aO" // x6
+// POST 类（社区签到 signIn）的 DS2 盐。旧盐 LyD1rXqMv2GJhnwdvCBjFOKGiKuLY3aO
+// 已被服务端拒绝，signIn 固定返回 -10001 invalid request，换这个才通。
+// GET 类仍用上面的 salt，不受影响。
+const salt2 = "t0qEgfub6cvueAPgR5m9aQWWVciEer7v" // x6
 const saltWeb = "sjdNFJB7XxyDWGIAk0eTV8AOCfMJmyEo"// lk2
 const oldsalt = "z8DRIUjNDT7IT5IZXvrUAxyupA1peND9"
 const passSalt = "JwYDpKvLj6MrMqqYU6jTKF17KNO2PXoS"
