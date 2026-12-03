@@ -1,0 +1,445 @@
+import fs from "node:fs"
+import gsCfg from "../model/gsCfg.js"
+import {
+  REDEEM_GAMES,
+  PREFIX_GAME,
+  SEEN_TTL,
+  parseRedeemCommand,
+  getCodes,
+  getAutoCodes,
+  getRoles,
+  redeemCode,
+  isTerminal,
+  isIdleError,
+  idleReason
+} from "../model/mys/redeemCode.js"
+
+const _path = process.cwd()
+const PLUGIN = "xiaoyao-cvs-plugin"
+const DATA_DIR = `${_path}/plugins/${PLUGIN}/data/redeem`
+
+/** 自动任务里同一条码最多试几次。非终结失败（网络、冷却、风控）不会无限重试 */
+const MAX_ATTEMPTS = 3
+
+/**
+ * 兑换码指令
+ *
+ * 前缀决定游戏：# 原神 / * 星铁 / % 绝区零（沿用 xhh-TL 的习惯），
+ * 也可以显式写游戏名（#星铁使用兑换码），游戏名优先。
+ *
+ * 自动兑换订阅存在 data/redeem/sub.json 里，不用 redis：
+ * 订阅是长期配置，redis 一清就没了；而 redis 只用来放临时去重状态。
+ */
+
+const sleep = ms => new Promise(r => setTimeout(r, ms))
+
+/** 同一用户同一游戏的兑换进行中标记，避免连点重复发起 */
+const inflight = new Set()
+/** 自动任务是否正在跑，避免上一轮没结束又起一轮 */
+let autoRunning = false
+
+/* ---------------- 订阅存储 ---------------- */
+
+function ensureDir() {
+  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true })
+}
+
+function subsFile() {
+  return `${DATA_DIR}/sub.json`
+}
+
+function readSubs() {
+  try {
+    const raw = fs.readFileSync(subsFile(), "utf8")
+    const data = JSON.parse(raw)
+    return data && typeof data === "object" ? data : {}
+  } catch {
+    return {}
+  }
+}
+
+/** 原子写：先写临时文件再改名，避免进程中途退出留下半个 json */
+function writeSubs(subs) {
+  ensureDir()
+  const tmp = `${subsFile()}.tmp`
+  fs.writeFileSync(tmp, JSON.stringify(subs, null, 2), "utf8")
+  try {
+    fs.renameSync(tmp, subsFile())
+  } catch {
+    // Windows 上偶尔会因为占用失败，退回直接覆盖
+    fs.writeFileSync(subsFile(), JSON.stringify(subs, null, 2), "utf8")
+    try { fs.unlinkSync(tmp) } catch { }
+  }
+}
+
+/** 订阅键：同一 qq 在同一游戏只保留一份，换群/换机器人时覆盖 */
+function subKey(qq, game) {
+  return `${qq}:${game}`
+}
+
+/* ---------------- 配置读取 ---------------- */
+
+function readConfig() {
+  try {
+    return gsCfg.getfileYaml(`${_path}/plugins/${PLUGIN}/config/`, "config") || {}
+  } catch {
+    return {}
+  }
+}
+
+/** 每次兑换请求的间隔，读配置但不信任它：低于 6 秒基本都会撞上接口冷却 */
+function cfgDelay() {
+  return Number(readConfig().redeemDelay) || 6500
+}
+
+/**
+ * 取一个能过兑换接口的 cookie
+ *
+ * 兑换必须带 cookie_token，只有 stoken 拼出来的串会固定返回 -1071。
+ *
+ * 两条路：
+ * 1. 正常指令：e 来自消息事件，e.user.mysUser.ck 直接可读
+ * 2. 自动任务：这里构造的 e 没有 e.user，读不到 ck，
+ *    只能按 qq 去库里找 Uers.ltuids → MysUsers.ck（见 getCookieFromDb）
+ */
+async function getRedeemCookie(e, user) {
+  const { cookie } = await user.getCookie(e)
+  if (cookie && /cookie_token(?:_v2)?=/.test(cookie)) return cookie
+  // getCookie 拿不到有效凭据时补一次直查
+  return await getCookieFromDb(String(e.user_id))
+}
+
+/**
+ * 查角色失败时给用户的话
+ *
+ * 和签到的 failKind 分档保持一致：只有 -100 是真凭据失效，
+ * 风控和限额重扫都没用，说成「重新绑定」只会让用户白费功夫。
+ */
+function roleErrorText(retcode) {
+  const RISK_CODES = [ 1034, 5003, 10035, 10041 ]
+  const LIMIT_CODES = [ 10101, 10102 ]
+  if (retcode === -100) return "登录状态失效，请重新发送 #扫码绑定"
+  if (RISK_CODES.includes(retcode)) return `米游社要求安全验证（retcode:${retcode}），请稍后再试`
+  if (LIMIT_CODES.includes(retcode)) return "米游社今日查询次数已达上限，请明天再试"
+  return `查询角色失败（retcode:${retcode}）`
+}
+
+/**
+ * 直接从数据库按 qq 取 ck
+ *
+ * 自动任务没有真实的消息事件，走不了 e.user。
+ * v3 的绑定关系在 Users.ltuids（逗号分隔），凭据在 MysUsers.ck。
+ * 有任何一步对不上就返回空，由调用方提示用户重新扫码。
+ */
+async function getCookieFromDb(qq) {
+  try {
+    const sq = globalThis.sequelize
+    if (!sq) return ""
+    const { QueryTypes } = await import("sequelize")
+
+    // Users.ltuids 是逗号分隔的米游社账号列表，取第一个有值的
+    const users = await sq.query(
+      "SELECT ltuids FROM Users WHERE id = ? LIMIT 1",
+      { replacements: [ qq ], type: QueryTypes.SELECT }
+    )
+    const ltuid = String(users?.[0]?.ltuids || "").split(/[,，\s]+/).filter(Boolean)[0]
+    if (!ltuid) return ""
+
+    const mys = await sq.query(
+      "SELECT ck FROM MysUsers WHERE ltuid = ? LIMIT 1",
+      { replacements: [ ltuid ], type: QueryTypes.SELECT }
+    )
+    const ck = String(mys?.[0]?.ck || "")
+    return /cookie_token(?:_v2)?=/.test(ck) ? ck : ""
+  } catch (err) {
+    Bot.logger.warn(`[兑换码] 直查凭据失败：${err.message}`)
+    return ""
+  }
+}
+
+/* ---------------- 指令入口 ---------------- */
+
+export async function redeemCodeCmd(e) {
+  const cmd = parseRedeemCommand(e.msg)
+  if (!cmd) return false
+
+  const game = REDEEM_GAMES[cmd.game]
+  const prefix = Object.keys(PREFIX_GAME).find(k => PREFIX_GAME[k] === cmd.game)
+  // 第二个参数 true 表示引用回复，与插件其它指令的行为保持一致
+  const reply = msg => e.reply(msg, true)
+
+  try {
+    // 关闭和查状态不需要登录态，功能被关掉时也得能用
+    if (cmd.action === "off") {
+      const subs = readSubs()
+      delete subs[subKey(e.user_id, cmd.game)]
+      writeSubs(subs)
+      await reply(`已关闭${game.name}自动兑换码`)
+      return true
+    }
+
+    if (cmd.action === "status") {
+      const enabled = !!readSubs()[subKey(e.user_id, cmd.game)]
+      const cfg = readConfig()
+      const globalOff = cfg.isRedeem === false
+      await reply(
+        `${game.name}自动兑换码：${enabled ? "已开启" : "未开启"}` +
+        `${globalOff ? "\n（管理员已关闭兑换码功能，暂时不会自动兑换）" : ""}`
+      )
+      return true
+    }
+
+    const cfg = readConfig()
+    if (cfg.isRedeem === false) {
+      await reply("兑换码功能已被主人关闭")
+      return true
+    }
+
+    if (cmd.action === "usage") {
+      await reply(
+        `${prefix}使用兑换码：兑换近期收录的兑换码\n` +
+        `${prefix}使用兑换码 兑换码：使用指定码，多个用空格分隔，最多 20 个\n` +
+        `${prefix}自动兑换码开启 / 关闭 / 状态\n` +
+        `前缀：# 原神、* 星铁、% 绝区零，也可写成 ${prefix}星铁使用兑换码`
+      )
+      return true
+    }
+
+    const User = (await import("../model/user.js")).default
+    const user = new User(e)
+
+    // 先确认有可用凭据，避免后面取了一堆码才发现没登录
+    const cookie = await getRedeemCookie(e, user)
+    if (!cookie) {
+      await reply(`请先发送 #扫码绑定 绑定${game.name}账号，或重新扫码刷新登录状态~`)
+      return true
+    }
+
+    if (cmd.action === "on") {
+      const subs = readSubs()
+      subs[subKey(e.user_id, cmd.game)] = {
+        qq: String(e.user_id),
+        bot: String(e.self_id || e.bot?.uin || ""),
+        group: e.isGroup ? String(e.group_id) : "",
+        game: cmd.game,
+        at: Date.now()
+      }
+      writeSubs(subs)
+      await reply(
+        `已开启${game.name}自动兑换码，只兑换官方前瞻直播码，每 10 分钟检查一次；` +
+        `结果发到${e.isGroup ? "本群" : "私聊"}`
+      )
+      return true
+    }
+
+    // 手动兑换
+    const key = `${e.user_id}:${cmd.game}`
+    if (inflight.has(key)) {
+      await reply("兑换进行中，请稍后再试")
+      return true
+    }
+    inflight.add(key)
+    try {
+      let codes = cmd.codes
+      if (!codes) {
+        await reply(`正在获取${game.name}近期兑换码，请稍候~`)
+        try {
+          codes = (await getCodes(cmd.game)).map(x => x.code)
+        } catch (err) {
+          if (isIdleError(err)) {
+            Bot.logger.mark(`[兑换码] 取码：${idleReason(err)}`)
+            await reply(`暂时没有可用的${game.name}兑换码（${idleReason(err)}），或直接发送兑换码本身~`)
+          } else {
+            Bot.logger.warn(`[兑换码] 取码失败：${err.message}`)
+            await reply("暂时取不到兑换码，请稍后再试，或直接发送兑换码本身~")
+          }
+          return true
+        }
+      }
+      if (!codes?.length) {
+        await reply(`暂无近期有效的${game.name}兑换码，可等前瞻直播后再试，或直接发送兑换码~`)
+        return true
+      }
+
+      await reply(`开始兑换${game.name}兑换码，共 ${codes.length} 个，请稍候~`)
+      const lines = await exchangeAll({ e, game: cmd.game, cookie, codes })
+      await report(reply, game.name, lines)
+    } finally {
+      inflight.delete(key)
+    }
+  } catch (err) {
+    Bot.logger.error(`[兑换码] 指令处理失败：${err.message}`)
+    await reply("兑换码操作失败，请稍后再试")
+  }
+  return true
+}
+
+/* ---------------- 兑换执行 ---------------- */
+
+/**
+ * 批量兑换
+ *
+ * 同一账号连续请求要留间隔，否则接口会返 -2016（冷却中）。
+ * 这里用 redis 记录「下次可请求时间」，手动和自动共用同一个节流，
+ * 避免两个入口同时打同一个账号。
+ */
+async function exchangeAll({ e, game, cookie, codes, subscription = null }) {
+  const g = REDEEM_GAMES[game]
+  const lines = []
+
+  const { retcode, roles } = await getRoles(game, cookie)
+  if (retcode !== 0) {
+    // 查角色失败要分情况说清楚，不能一律当成「登录失效」让用户白去重扫：
+    // -100 才是凭据问题；风控和限额重扫也没用
+    return [`账号：${roleErrorText(retcode)}`]
+  }
+  if (!roles.length) {
+    return [`该账号下没有${g.name}角色，无需兑换`]
+  }
+
+  for (const role of roles) {
+    const ltuid = role.game_uid
+    for (const code of codes) {
+      // 自动任务可能在半路被关闭，每一轮都重新确认
+      if (subscription && !readSubs()[subscription.key]) return lines
+
+      const stateKey = `xiaoyao:redeem:${game}:${ltuid}:${code}`
+      let tried = 0
+      if (subscription) {
+        // 自动任务跳过已经有结论的码，避免每次重复请求
+        const raw = await redis.get(stateKey)
+        const state = raw ? JSON.parse(raw) : {}
+        if (state.done || (state.attempts || 0) >= MAX_ATTEMPTS) continue
+        // 累加而不是恒定 1：否则网络抖动 / 冷却这类非终结失败会被无限重试
+        tried = Number(state.attempts) || 0
+      }
+
+      // 节流：跨指令、跨任务共享。接口对同一账号有冷却，低于 6 秒容易返 -2016
+      const gap = Math.max(6000, Number(cfgDelay()) || 6500)
+      const nextKey = `xiaoyao:redeem:next:${game}:${ltuid}`
+      const wait = Math.min(gap, Math.max(0, Number(await redis.get(nextKey) || 0) - Date.now()))
+      if (wait) await sleep(wait)
+
+      let result
+      try {
+        result = await redeemCode(game, role, cookie, code)
+      } catch (err) {
+        Bot.logger.warn(`[兑换码] ${game}/${ltuid}/${code} 请求失败：${err.message}`)
+        result = { retcode: null, msg: "兑换失败，请稍后再试", stop: false }
+      }
+      await redis.set(nextKey, String(Date.now() + gap), { EX: 60 })
+
+      if (subscription) {
+        await redis.set(stateKey, JSON.stringify({
+          done: isTerminal(result.retcode),
+          attempts: tried + 1,
+          retcode: result.retcode
+        }), { EX: SEEN_TTL })
+      }
+
+      lines.push(`${role.nickname || ltuid}（${ltuid}）· ${code}：${result.msg}`)
+      // 凭据失效或频率异常，这个账号剩下的码不用再试
+      if (result.stop) break
+    }
+  }
+  return lines
+}
+
+/** 结果分批发送，避免多角色多码时超出平台消息长度 */
+async function report(reply, gameName, lines) {
+  if (!lines.length) return
+  for (let i = 0; i < lines.length; i += 12) {
+    await reply(`${gameName}兑换结果：\n${lines.slice(i, i + 12).join("\n")}`)
+  }
+}
+
+/* ---------------- 自动兑换 ---------------- */
+
+/**
+ * 自动兑换任务
+ *
+ * 只兑换官方前瞻直播码：那才是真正限时、刚放出的码，值得立刻去兑。
+ * 社区码表收录的是长期有效的码，用户手动发一次即可，没必要每分钟刷。
+ */
+export async function redeemAutoTask() {
+  if (autoRunning) return
+  const cfg = readConfig()
+  if (cfg.isRedeem === false || cfg.isRedeemAuto === false) return
+
+  const subs = readSubs()
+  const entries = Object.entries(subs)
+  if (!entries.length) return
+
+  autoRunning = true
+  try {
+    for (const [key, sub] of entries) {
+      if (!sub?.qq || !REDEEM_GAMES[sub.game]) continue
+      // 任务跑的过程中用户可能已经关掉了订阅
+      if (!readSubs()[key]) continue
+
+      try {
+        let codes
+        try {
+          codes = (await getAutoCodes(sub.game)).map(x => x.code)
+        } catch (err) {
+          // 直播没开播 / 还没到放码时间都是常态，不是故障，用小日志记一下就好
+          if (isIdleError(err)) Bot.logger.mark(`[兑换码] 自动兑换（${sub.game}）暂无可兑码：${idleReason(err)}`)
+          else throw err
+          continue
+        }
+        if (!codes.length) continue
+
+        const bot = Bot[sub.bot] || (String(Bot.uin) === String(sub.bot) ? Bot : null)
+        if (!bot) {
+          Bot.logger.warn(`[兑换码] 自动兑换：订阅机器人不可用 ${sub.bot}`)
+          continue
+        }
+        const target = sub.group ? bot.pickGroup?.(sub.group) : bot.pickFriend?.(sub.qq)
+        if (!target?.sendMsg) continue
+
+        // 构造一个最小的事件对象，让 User 能按这个 qq 读到已绑定的账号
+        const e = {
+          user_id: sub.qq,
+          self_id: sub.bot,
+          bot,
+          isGroup: !!sub.group,
+          group_id: sub.group || undefined,
+          msg: "",
+          message: [],
+          reply() { }
+        }
+        const User = (await import("../model/user.js")).default
+        const user = new User(e)
+        const cookie = await getRedeemCookie(e, user)
+        if (!cookie) {
+          Bot.logger.mark(`[兑换码] 自动兑换：${sub.qq} 凭据不可用，跳过`)
+          continue
+        }
+
+        const lines = await exchangeAll({
+          e,
+          game: sub.game,
+          cookie,
+          codes,
+          subscription: { key }
+        })
+        // 用户可能在兑换途中关掉了订阅，此时不再推送
+        if (lines.length && readSubs()[key]) {
+          await report(msg => target.sendMsg(`自动兑换码 · ${sub.qq}\n${msg}`), REDEEM_GAMES[sub.game].name, lines)
+        }
+      } catch (err) {
+        Bot.logger.error(`[兑换码] 自动兑换失败（${sub.game}）：${err.message}`)
+      }
+    }
+  } finally {
+    autoRunning = false
+  }
+}
+
+export const rule = {
+  redeemCode: {
+    // 只认 # * % 三种前缀，避免和「#兑换码」这类查码指令抢
+    reg: "^\\s*[#*%]\\s*(?:(?:原神|星铁|星穹铁道|绝区零))?\\s*(?:使用兑换码|兑换码使用|自动兑换码)",
+    describe: "使用兑换码"
+  }
+}

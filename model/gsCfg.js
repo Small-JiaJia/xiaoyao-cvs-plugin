@@ -24,6 +24,35 @@ class GsCfg {
     if (!fs.existsSync(set)) fs.copyFileSync(`./plugins/${plugin}/defSet/${app}/${name}.yaml`, set)
   }
 
+  /**
+   * 写回 config.yaml 的顶层字段（锅巴面板保存时用）
+   *
+   * 只改传入的 key，其余内容原样保留——包括注释：
+   * 这个文件是给用户手改的，如果整份 YAML.stringify 一遍，所有注释都会丢。
+   * 所以走「读文档 → 在 Document 上改 → 写回」而不是「parse → 改对象 → stringify」。
+   */
+  setConfigFields(fields = {}) {
+    this.cpCfg("config", "config")
+    const file = `./plugins/${plugin}/config/config.yaml`
+    const raw = fs.readFileSync(file, "utf8")
+    const doc = YAML.parseDocument(raw)
+    for (let [ key, value ] of Object.entries(fields)) {
+      // 匹配到已有 key 就就地改值，注释与顺序都不动；没有才追加
+      doc.set(key, value)
+    }
+    // 先写临时文件再重命名，避免写一半被读到
+    const tmp = `${file}.tmp`
+    fs.writeFileSync(tmp, doc.toString(), "utf8")
+    try {
+      fs.renameSync(tmp, file)
+    } catch {
+      // Windows 上偶尔占用失败，退回直接覆盖
+      fs.writeFileSync(file, doc.toString(), "utf8")
+      try { fs.unlinkSync(tmp) } catch { }
+    }
+    return true
+  }
+
   async getMasterQQ() {
     let qq
     if (isV3) {

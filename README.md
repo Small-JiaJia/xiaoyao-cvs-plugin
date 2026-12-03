@@ -73,7 +73,8 @@ pnpm install -P
 8. 发送 `#崩坏3签到` 可签到崩坏3游戏模块，具体支持【崩坏3、原神、崩坏2、未定义事件】
 9. 发送 `#云原神签到` 可签到云原神游戏
 10. 支持 stoken 绑定以及相关的操作，如 `#更新抽卡记录`
-11. 默认配置文件位于 `./plugins/xiaoyao-cvs-plugin/defSet/config/config.yaml`
+11. 兑换码：`#使用兑换码` 原神、`*使用兑换码` 星铁、`%使用兑换码` 绝区零；不带码自动取近期码，也可直接跟码。`#自动兑换码开启` 订阅官方前瞻直播码（关闭 / 状态同理，前缀换游戏）
+12. 默认配置文件位于 `./plugins/xiaoyao-cvs-plugin/defSet/config/config.yaml`
 
 ## 后续计划
 
@@ -99,4 +100,4 @@ pnpm install -P
 | --- | --- |
 | [xiaoyao-cvs-plugin](https://github.com/Ctrlcvs/xiaoyao-cvs-plugin) | 原项目作者 [@ctrlcvs](https://github.com/Ctrlcvs) |
 | [xiaoyao-cvs-plugin](https://gitee.com/qsyhh/xiaoyao-cvs-plugin) | 热心二改作者 [@qsyhh](https://gitee.com/qsyhh) |
-| [xhh-TL](https://github.com/cchanlan/xhh-TL) | 社区签到校验问题的排查思路参考自该项目，作者 [@cchanlan](https://github.com/cchanlan) |
+| [xhh-TL](https://github.com/cchanlan/xhh-TL) | 社区签到校验问题的排查思路、三游戏兑换码的取码源与指令前缀约定参考自该项目，作者 [@cchanlan](https://github.com/cchanlan) |

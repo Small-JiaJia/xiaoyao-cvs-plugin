@@ -8,6 +8,7 @@ import { rule as adminRule, sysCfg, updateTemp, updateMiaoPlugin } from "./admin
 import { rule as userRule, delSign, updCookie, userInfo, gclog, mytoken, gcPaylog, bindStoken, bindLogin_ticket, cloudToken } from "./user.js"
 import { rule as signRule, sign, bbsSign, cloudSign, seach, cookiesDocHelp, signTask } from "./sign.js"
 import { rule as topupLoginRule, qrCodeLogin, UserPassMsg } from "./mhyTopUpLogin.js"
+import { rule as redeemRule, redeemCodeCmd, redeemAutoTask } from "./redeem.js"
 
 export {
   updateTemp,
@@ -19,6 +20,8 @@ export {
   seach,
   bindLogin_ticket,
   bbsSign,
+  redeemCodeCmd,
+  redeemAutoTask,
   UserPassMsg,
   gclog,
   mytoken,
@@ -72,6 +75,7 @@ let rule = {
   ...signRule,
   ...adminRule,
   ...topupLoginRule,
+  ...redeemRule,
   ...mapRule
 }
 
@@ -98,6 +102,10 @@ async function task() {
   })
   schedule.scheduleJob(set.noteTask, function() {
     if (set.isNoteTask) DailyNoteTask()
+  })
+  // 自动兑换码：官方前瞻直播码只在开播前后几小时存在，10 分钟检查一次足够
+  schedule.scheduleJob(set.redeemTask || "0 */10 * * * ?", function() {
+    redeemAutoTask()
   })
 }
 

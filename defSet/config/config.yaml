@@ -28,8 +28,8 @@ isCloudSign: false
 cloudSignTime: 0 2 4 * * ? 
 # 云原神签到成功是否推送
 isCloudSignMsg: false
-# 云原神帮助文档：Token 抓取教程（安卓 / 免 root，HttpCanary 抓包）
-cloudDoc: https://cloud-genshin-token.app.workbuddy.host/?sharecode=ONQIEPICAC
+# 云原神帮助文档：Token 抓取教程（安卓）
+cloudDoc: https://docs.qq.com/doc/DSndOemxvbnZ5WWZt
 #更新抽卡记录缓存时间默认5分钟
 gclogEx: 5
 # 体力设置开启关闭权限  1-群管理员才能开启关闭 2-主人才能开启关闭
@@ -38,5 +38,13 @@ noteSetAuth: 2
 noteTask: 0 0/10 * * * ? 
 # 全局开关体力推送  关闭后不可操作体力推送相关内容 true开启 false 关闭
 isNoteTask: false
+# 兑换码功能总开关，false 后手动与自动兑换都不可用
+isRedeem: true
+# 自动兑换码开关，关闭后已订阅的用户也不再自动兑换
+isRedeemAuto: true
+# 自动兑换码检查间隔，Cron表达式。官方前瞻码只在开播前后几小时存在，10分钟一次足够
+redeemTask: 0 */10 * * * ?
+# 兑换码自动兑换每次请求间隔（毫秒），接口对同一账号有冷却，不建议低于 6000
+redeemDelay: 6500
 # 验证码接口token，原先对接的第三方打码服务已停用，留空即可
 getToken: 
