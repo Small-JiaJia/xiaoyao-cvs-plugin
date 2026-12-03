@@ -12,17 +12,17 @@ let cfgMap = {
   "获取sk": "ck.sk",
   "扫码绑定": "mhy.qrcode"
 }
-let sysCfgReg = `^#(逍遥|图鉴)设置\\s*(${lodash.keys(cfgMap).join("|")})?\\s*(.*)$`
+let sysCfgReg = `^#逍遥设置\\s*(${lodash.keys(cfgMap).join("|")})?\\s*(.*)$`
 
 export const rule = {
   updateMiaoPlugin: {
     hashMark: true,
-    reg: "^#(逍遥|图鉴)插件(强制)?更新",
+    reg: "^#逍遥插件(强制)?更新",
     describe: "【#管理】插件更新"
   },
   updateTemp: {
     hashMark: true,
-    reg: "^#(逍遥|图鉴)模板(强制)?更新$",
+    reg: "^#逍遥模板(强制)?更新$",
     describe: "【#管理】更新体力模板"
   },
   sysCfg: {

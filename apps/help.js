@@ -9,7 +9,7 @@ const helpPath = `${_path}/plugins/xiaoyao-cvs-plugin/resources/help`
 const path_ = "/plugins/xiaoyao-cvs-plugin/resources/common/layout/"
 
 export async function help(e, { render }) {
-  if (!/逍遥|图鉴/.test(e.msg) && !Cfg.get("sys.help", false)) return false
+  if (!/逍遥/.test(e.msg) && !Cfg.get("sys.help", false)) return false
 
   let custom = {}
   let help = {}
