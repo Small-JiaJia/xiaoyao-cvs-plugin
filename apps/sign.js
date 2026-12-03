@@ -8,7 +8,9 @@ let ForumData = Data.readJSON(`${_path}/plugins/xiaoyao-cvs-plugin/defSet/json`,
 const GameForums = lodash.filter(ForumData, v => v.game !== false)
 export const rule = {
   sign: {
-    reg: `^#*(${lodash.map(GameForums, v => v.otherName.join("|")).join("|")}|游戏)签到$`,
+    // 「游戏」与「米哈游」都是不限游戏的统称：前者是老写法，保留以免已经在用的用户失效。
+    // 这些签到全部走米哈游自家接口，叫「米哈游签到」更准确
+    reg: `^#*(${lodash.map(GameForums, v => v.otherName.join("|")).join("|")}|游戏|米哈游|mhy)签到$`,
     describe: "游戏内每日签到"
   },
   bbsSign: {

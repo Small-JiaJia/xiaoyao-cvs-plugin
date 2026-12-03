@@ -21,11 +21,6 @@ export const helpList = [
         icon: 61,
         title: "#米游币查询",
         desc: "查询米游社账号米游币余额"
-      },
-      {
-        icon: 66,
-        title: "#**在哪里",
-        desc: "原神地图资源点查询"
       }
     ]
   },
@@ -45,7 +40,7 @@ export const helpList = [
       {
         icon: 92,
         title: "#刷新ck",
-        desc: "重置当前cookie"
+        desc: "手动刷新登录凭据（通常不用：失效会自动刷新）"
       }
     ]
   },
@@ -59,8 +54,13 @@ export const helpList = [
       },
       {
         icon: 78,
-        title: "#崩坏三签到",
-        desc: "其余模块签到支持（崩坏3|崩坏2|未定义）"
+        title: "#米哈游签到",
+        desc: "一键签到所有已勾选游戏，也可只签单个（原神 / 星铁 / 绝区零 等）"
+      },
+      {
+        icon: 78,
+        title: "#崩坏3签到",
+        desc: "单游戏签到（崩坏3|崩坏2|未定事件簿|原神|崩坏星穹铁道|绝区零）"
       },
       {
         icon: 80,
@@ -80,8 +80,8 @@ export const helpList = [
     list: [
       {
         icon: 57,
-        title: "#逍遥设置",
-        desc: "例如#逍遥设置体力开启（关闭）"
+        title: "#开启体力推送",
+        desc: "同样可用 #关闭体力推送；群里可按阈值设置（阈值|上限+数字）"
       },
       {
         icon: 58,
