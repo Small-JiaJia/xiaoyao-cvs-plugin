@@ -12,6 +12,7 @@ import {
     Data
 } from "../components/index.js";
 import moment from 'moment'
+import { refreshCk, saveRefreshedCk, applyToUser, findStokenEntry } from './mys/ckRefresh.js'
 
 const _path = process.cwd();
 const plugin = "xiaoyao-cvs-plugin"
@@ -110,7 +111,42 @@ export default class user {
         }
         this.miHoYoApi = new miHoYoApi(this.e);
         let res = await this.miHoYoApi.getData(type, data)
+        // 命中登录失效时先试着自己救一次：stoken 通常还是好的，只是 cookie 过期了。
+        // 刷新成功就重发这一个请求，失败再让上层走原有的分档提示
+        if (failKind(res?.retcode) === 'cookie') {
+            const retried = await this.tryRefreshAndRetry(type, data)
+            if (retried) return retried
+        }
         return res
+    }
+
+    /**
+     * 用本地 stoken 换一份新 ck，成功则重发一次原请求
+     *
+     * 重发不走 getData，而是直接调 miHoYoApi，这样「重发」这件事本身不会再触发刷新，
+     * 天然只有一个回合，不用往业务参数里塞标记位
+     * @returns {Promise<object|false>} 重发的响应；救不回来返回 false
+     */
+    async tryRefreshAndRetry(type, data) {
+        try {
+            const uid = this.e?.uid || this.e?.user?.getUid?.('gs') || ''
+            const r = await refreshCk(this.e.user_id, uid)
+            if (!r.ck) {
+                // 换不出来：stoken 真死了才值得让用户重扫，其余情况只记日志
+                if (r.stokenDead) Bot.logger.warn(`[ck自愈] stoken 已失效 qq:${this.e.user_id}：${r.reason}`)
+                else Bot.logger.mark(`[ck自愈] 刷新未成功 qq:${this.e.user_id}：${r.reason}`)
+                return false
+            }
+            Bot.logger.mark(`[ck自愈] 已换新 ck 并重发 ${type} qq:${this.e.user_id}`)
+            applyToUser(this.e, r.ck)
+            saveRefreshedCk(this.e.user_id, r.ck, r.ltoken)
+            const api = new miHoYoApi(this.e)
+            const retryRes = await api.getData(type, data)
+            return retryRes || false
+        } catch (err) {
+            Bot.logger.mark(`[ck自愈] 异常 qq:${this.e.user_id}：${err.message}`)
+            return false
+        }
     }
 
     async multiSign(forumData, isCk = false) {
@@ -309,10 +345,20 @@ export default class user {
             res = res || {}
             // 只有 -100 才清理本地 sk；限额和风控都不动凭据
             if (failKind(retcode) === 'cookie') {
-                // 明确「登录失效」才清理本地 sk；网络超时等异常（res 为 false）不能删，
-                // 否则一次抖动就会把用户已绑定的 stoken 清掉
-                res.message = `登录Stoken失效请重新获取cookies或stoken保存~`;
-                await this.delSytk(yamlDataUrl, this.e, "stoken", true)
+                // 走到这里说明 getData 里已经试过用 stoken 换新 ck 且没救回来。
+                // 再确认一次 stoken 本身是否已死：死了才删，避免把还能用的 stoken 删掉
+                const entry = findStokenEntry(this.e.user_id, this.e?.uid)
+                const probe = entry ? await refreshCk(this.e.user_id, entry.stuid || entry.uid) : { ck: "" }
+                if (probe.ck) {
+                    // 刚刚能换出来，说明只是这次请求的时机问题，不删凭证
+                    res.message = `米游社登录状态异常，已自动刷新凭据，请重新发送指令`
+                } else if (probe.stokenDead || !entry) {
+                    res.message = `登录已过期，发送【#扫码绑定】重新扫码即可~`
+                    await this.delSytk(yamlDataUrl, this.e, "stoken", true)
+                } else {
+                    // 换不出来但也没被判死（网络/风控），保留凭证，下次还能自动救
+                    res.message = `米游社接口异常，请稍后重试（已绑定的 stoken 未受影响）`
+                }
             } else if (failKind(retcode) === 'limit') {
                 res.message = `米游社今日查询次数已达上限，请明天再试（不影响已绑定的 stoken）`
             } else {
