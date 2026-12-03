@@ -12,6 +12,7 @@ import gsCfg from '../model/gsCfg.js';
 import fs from "fs";
 import YAML from 'yaml'
 import User from "../model/user.js"
+import { refreshCk, listAccounts, saveRefreshedCk } from "../model/mys/ckRefresh.js"
 
 export const rule = {
 	userInfo: {
@@ -401,40 +402,57 @@ export async function updCookie(e) {
 	e._reply = e.reply;
 	e.reply = (msg) => {
 		sendMsg.push(msg)
+	};
+	// 按 stuid 去重：yaml 的 key 是游戏 uid，一个米游社账号下的原神/星铁/绝区零
+	// 各占一条但共享同一个 stoken，逐条刷会重复调用同一个接口
+	let accounts = listAccounts(e.user_id).map(x => ({
+		...x,
+		region: getServer(x.uid)
+	}));
+	if (!accounts.length) {
+		e.reply("本地没有可用的 stoken，请重新【#扫码绑定】")
+		await utils.replyMake(e, sendMsg, 0)
+		return true;
 	}
-	for (let item of Object.keys(stoken)) {
-		e.region = getServer(stoken[item].uid)
-		e.uid = stoken[item].uid
-		if (!e?.uid) {
+	for (let item of accounts) {
+		e.region = item.region
+		e.uid = item.uid
+		if (!item.uid) {
 			Bot.logger.mark(`[刷新ck][stoken读取]qq:${e?.user_id}；uid:${e?.uid}`)
-			continue; //奇怪的东西
-		}
-		// ltoken 为空时拼出来的 ck 会固定 -100，刷了也没用，先拦下来提示重扫
-		if (!stoken[item].ltoken) {
-			e.reply(`uid:${stoken[item].uid},本地记录缺少 ltoken，无法刷新，请重新【#扫码绑定】`)
 			continue;
 		}
-		let res = await user.getData("exchange", { token: stoken[item].stoken, mid: stoken[item]?.mid }, false)
-		if (!res?.data) {
-			// res 在请求异常时为 false，直接取 .message 会抛 TypeError
-			e.reply(`uid:${stoken[item].uid},请求异常：${res?.message || "接口无响应"}`)
-			continue;
+		// 用户主动刷新，跳过自动刷新留下的 60 秒缓存，否则会拿到刚换过的旧结果
+		let r = await refreshCk(e.user_id, item.stuid, item.entry, true)
+		if (!r.ck) {
+			// stoken 真死了才值得让用户重扫；网络异常只是这次没换成功
+			const tip = r.stokenDead
+				? `uid:${item.uid},登录已过期，请重新【#扫码绑定】`
+				: `uid:${item.uid},刷新失败：${r.reason || "接口无响应"}`
+			e.reply(tip)
+			continue
 		}
-		let ck = res?.data?.token?.token
-		e.msg = `ltoken=${stoken[item].ltoken};ltuid=${stoken[item].stuid};cookie_token=${ck}; account_id=${stoken[item].stuid};`
+		e.msg = r.ck
 		if (isGet) {
-			sendMsg = [...sendMsg, ...[`uid:${stoken[item].uid}`, e.msg]]
+			sendMsg = [...sendMsg, ...[`uid:${item.uid}`, e.msg]]
 		} else {
-			if (isV3) {
-				let userck = (await import(`file://${_path}/plugins/genshin/model/user.js`)).default
-				e.ck = e.msg;
-				await (new userck(e)).bing()
-			} else {
-				let {
-					bingCookie
-				} = (await import(`file://${_path}/lib/app/dailyNote.js`))
-				e.isPrivate = true;
-				await bingCookie(e)
+			// 先写回本地 yaml 再去写库：bing() 那边依赖 genshin 的渲染与 redis，
+			// 它抛错时不该连累本地凭证更新，否则下次自动刷新又拿旧 ltoken 去拼 ck
+			saveRefreshedCk(e.user_id, r.ck, r.ltoken)
+			try {
+				if (isV3) {
+					let userck = (await import(`file://${_path}/plugins/genshin/model/user.js`)).default
+					e.ck = e.msg;
+					await (new userck(e)).bing()
+				} else {
+					let {
+						bingCookie
+					} = (await import(`file://${_path}/lib/app/dailyNote.js`))
+					e.isPrivate = true;
+					await bingCookie(e)
+				}
+			} catch (err) {
+				// 写库失败不影响本次返回的 ck，用户仍可继续用；只记一条便于排查
+				Bot.logger.warn(`[刷新ck] 写入米游社库失败 uid:${item.uid}：${err.message}`)
 			}
 		}
 	}
