@@ -2,7 +2,6 @@ import lodash from "lodash"
 import schedule from "node-schedule"
 import gsCfg from "../model/gsCfg.js"
 import { versionInfo, help } from "./help.js"
-import { rule as mapRule, genShenMap, delMapData } from "./map.js"
 import { Note, DailyNoteTask, Note_appoint, noteTask, pokeNote } from "./Note.js"
 import { rule as adminRule, sysCfg, updateTemp, updateMiaoPlugin } from "./admin.js"
 import { rule as userRule, delSign, updCookie, userInfo, gclog, mytoken, gcPaylog, bindStoken, bindLogin_ticket, cloudToken } from "./user.js"
@@ -14,7 +13,6 @@ export {
   updateTemp,
   delSign,
   gcPaylog,
-  delMapData,
   cloudSign,
   qrCodeLogin,
   seach,
@@ -34,7 +32,6 @@ export {
   Note_appoint,
   signTask,
   pokeNote,
-  genShenMap,
   cookiesDocHelp,
   sysCfg,
   help,
@@ -48,11 +45,11 @@ const _path = process.cwd()
 
 let rule = {
   versionInfo: {
-    reg: "^#(逍遥|图鉴)版本$",
+    reg: "^#逍遥版本$",
     describe: "【#帮助】 逍遥版本介绍"
   },
   help: {
-    reg: "^#?(逍遥|图鉴)?(命令|帮助|菜单|help|说明|功能|指令|使用说明)$",
+    reg: "^#?(逍遥)?(命令|帮助|菜单|help|说明|功能|指令|使用说明)$",
     describe: "查看插件的功能"
   },
   Note: {
@@ -75,8 +72,7 @@ let rule = {
   ...signRule,
   ...adminRule,
   ...topupLoginRule,
-  ...redeemRule,
-  ...mapRule
+  ...redeemRule
 }
 
 lodash.forEach(rule, r => {
