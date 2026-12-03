@@ -222,14 +222,17 @@ class GsCfg {
    * 定位某个 qq 的 stoken 文件
    *
    * 目录里可能同时存在 `qq.yaml` 和 `qq-<后缀>.yaml` 两种命名。这里优先精确匹配，
-   * 找不到才退回带后缀的历史命名，但**只在候选唯一时**才用。
+   * 找不到才退回带后缀的历史命名，多个候选时取修改时间最新的那份。
    *
-   * 为什么候选多的时候不能随便挑一个：一个 qq 前缀下可能挂着多个不同米游社账号的
-   * 历史文件（stuid 各不相同），挑错就等于把别人的凭据当成自己的，会导致签到签错号、
-   * 甚至把别人的 stoken 换掉。宁可返回 null 让调用方提示重新绑定，也不能猜。
+   * 关于 `qq-<后缀>`：官方机器人的 user_id 是 `机器人号-用户OpenID` 形式，
+   * 前缀的机器人号是共用的，**后缀才是区分用户的依据**。所以这里的前缀匹配
+   * 只会在同一个用户自己的多个历史文件之间挑选，不会跨到别的用户。
+   *
+   * 注意别用「纯机器人号」去查：`102053821` 这种只截掉后缀的写法会把所有用户
+   * 的文件都算作候选，属于调用方传错了 id，正常流程里 e.user_id 始终是完整形式。
    *
    * @param {string} userId 真实的 user_id（可能是 `机器人号-OpenID` 形式）
-   * @returns {string|null} 可用路径，找不到或有歧义返回 null
+   * @returns {string|null} 可用路径，找不到返回 null
    */
   resolveStokenFile(userId) {
     const dir = `./plugins/${plugin}/data/yaml/`
@@ -246,15 +249,15 @@ class GsCfg {
     } catch {
       return null
     }
-    if (candidates.length === 1) return `${dir}${candidates[0]}`
-    if (candidates.length > 1) {
-      // 有歧义：只记日志，不猜。调用方会当作「没有绑定」处理，用户重新扫码即可
-      Bot.logger.warn(
-        `[stoken读取] ${name} 存在 ${candidates.length} 个历史文件，无法确定归属，` +
-        `已跳过（如需恢复请重新 #扫码绑定）`
-      )
-    }
-    return null
+    if (!candidates.length) return null
+    candidates.sort((a, b) => {
+      try {
+        return fs.statSync(`${dir}${b}`).mtimeMs - fs.statSync(`${dir}${a}`).mtimeMs
+      } catch {
+        return 0
+      }
+    })
+    return `${dir}${candidates[0]}`
   }
 
   /** 写入时应使用的路径：已存在历史命名就沿用，否则用标准名 */
