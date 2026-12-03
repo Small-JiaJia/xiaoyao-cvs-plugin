@@ -1,6 +1,24 @@
 import User from "./user.js";
 import utils from './mys/utils.js';
 import Common from "../components/Common.js";
+
+/**
+ * 按钮事件的被动回复凭据只有 5 分钟，扫码最长要等这么久，超时提示几乎必然踩线。
+ * 过期时只记一条日志，别让适配器把整段堆栈刷到控制台。
+ */
+async function replyQuietly(e, msg) {
+    try {
+        await e.reply(msg, true)
+    } catch (err) {
+        const expired = err?.code === 40034026 || /event_id.*过期/i.test(err?.message || "")
+        if (expired) {
+            Bot.logger.warn(`[扫码登录] 回复凭据已过期，本条提示未送达 qq:${e.user_id}`)
+        } else {
+            Bot.logger.error(`[扫码登录] 回复失败：${err.message}`)
+        }
+    }
+}
+
 export default class mysTopLogin {
     constructor(e) {
         this.e = e;
@@ -45,14 +63,16 @@ export default class mysTopLogin {
         await utils.redisSet(this.e.user_id, "GetQrCode", { GetQrCode: 1 }, 60 * 5) //设置5分钟缓存避免重复触发
         let res;
         let RedisData = await utils.redisGet(this.e.user_id, "GetQrCode")
-        for (let n = 1; n < 60; n++) {
+        // 60 次 × 5 秒会跑到 5 分钟之后，按钮事件的回复凭据此时已失效，
+        // 留 50 次（约 4 分半），保证「验证超时」这条还能正常送达
+        for (let n = 1; n < 50; n++) {
             await utils.sleepAsync(5000)
             res = await this.user.getData("qrCodeQuery", {
                 device: this.device, ticket
             },false)
             if (res?.data?.status == "Scanned" && RedisData.GetQrCode == 1) {
                 Bot.logger.mark(JSON.stringify(res))
-                await this.e.reply("二维码已扫描，请确认登录", true)
+                await replyQuietly(this.e, "二维码已扫描，请确认登录")
                 RedisData.GetQrCode++;
             }
             if (res?.data?.status == "Confirmed") {
@@ -64,7 +84,7 @@ export default class mysTopLogin {
         // tokens 为空数组时是真值，原来的 `!res.data.tokens && !user_info` 拦不住，
         // 会在下面取 user_info.aid 时抛 TypeError，这里改成判长度
         if (!res?.data?.tokens?.length || !res?.data?.user_info) {
-            await this.e.reply("验证超时", true)
+            await replyQuietly(this.e, "验证超时")
             return false
         }
         const uid = res.data.user_info.aid || res.data.user_info.uid || res.data.user_info.account_id

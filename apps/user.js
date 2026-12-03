@@ -388,7 +388,7 @@ export async function delSign(e) {
 export async function updCookie(e) {
 	let stoken = await gsCfg.getUserStoken(e.user_id);
 	if (Object.keys(stoken).length == 0) {
-		e.reply("请先绑定stoken\n发送【stoken帮助】查看配置教程")
+		e.reply("还没绑定米游社账号，发送【#扫码绑定】扫码即可~")
 		return true;
 	}
 	let isGet = e.msg.includes("获取")
