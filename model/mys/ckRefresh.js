@@ -17,10 +17,10 @@
 import YAML from "yaml"
 import fs from "node:fs"
 import miHoYoApi from "./mihoyoApi.js"
+import gsCfg from "../gsCfg.js"
 
 const _path = process.cwd()
 const PLUGIN = "xiaoyao-cvs-plugin"
-const YAML_DIR = `${_path}/plugins/${PLUGIN}/data/yaml`
 
 /** 同一账号在这个窗口内只换一次，批量接口里多个 sibling 同时失效时不会各换一遍 */
 const REFRESH_TTL = 60 * 1000
@@ -36,6 +36,29 @@ function isStokenDead(res) {
 }
 
 /**
+ * 读取某个 qq 的 stoken 记录
+ *
+ * 路径统一交给 gsCfg 解析，不要在这里自己拼 `${qq}.yaml`：
+ * 1. qq 不一定是纯数字（QQBot 是 `机器人号-OpenID`），直接拼路径可能撞上非法字符
+ * 2. 目录里存在历史命名（带后缀的），只认标准名会读不到
+ * @returns {object} 解析后的对象，读不到返回空对象
+ */
+function readStokenData(qq) {
+  let file
+  try {
+    file = gsCfg.resolveStokenFile(qq)
+  } catch {
+    return {}
+  }
+  if (!file) return {}
+  try {
+    return YAML.parse(fs.readFileSync(file, "utf8")) || {}
+  } catch {
+    return {}
+  }
+}
+
+/**
  * 列出这个 qq 名下的所有米游社账号，按 stuid 去重
  *
  * yaml 的 key 是游戏 uid，同一个米游社账号下的原神/星铁/绝区零会各占一条，
@@ -45,14 +68,7 @@ function isStokenDead(res) {
  * @returns {Array<{stuid: string, uid: string, entry: object}>}
  */
 export function listAccounts(qq) {
-  const file = `${YAML_DIR}/${qq}.yaml`
-  if (!fs.existsSync(file)) return []
-  let data
-  try {
-    data = YAML.parse(fs.readFileSync(file, "utf8")) || {}
-  } catch {
-    return []
-  }
+  const data = readStokenData(qq)
   const out = []
   const seen = new Set()
   for (const entry of Object.values(data)) {
@@ -67,14 +83,8 @@ export function listAccounts(qq) {
 
 /** 从本地 yaml 里找出这个账号的 stoken 记录。按 qq 的整份文件读，再按 stuid / uid 匹配 */
 export function findStokenEntry(qq, ltuid) {
-  const file = `${YAML_DIR}/${qq}.yaml`
-  if (!fs.existsSync(file)) return null
-  let data
-  try {
-    data = YAML.parse(fs.readFileSync(file, "utf8")) || {}
-  } catch {
-    return null
-  }
+  const data = readStokenData(qq)
+  if (!Object.keys(data).length) return null
   const target = String(ltuid || "")
   for (const entry of Object.values(data)) {
     if (!entry || typeof entry !== "object" || !entry.stoken) continue
@@ -172,8 +182,15 @@ export async function refreshCk(qq, ltuid, entry, skipCache = false) {
 
 /** 换到新 ck 后写回本地 yaml，让下次启动直接可用；顺手更新 ltoken */
 export function saveRefreshedCk(qq, ck, ltoken) {
-  const file = `${YAML_DIR}/${qq}.yaml`
-  if (!fs.existsSync(file)) return false
+  // 走 gsCfg 的路径解析：沿用已有文件（可能是历史命名），没有才落到标准名，
+  // 避免新旧两套文件各存一份、下次又读到旧的那份
+  let file
+  try {
+    file = gsCfg.resolveStokenFile(qq) || gsCfg.stokenFilePath(qq)
+  } catch {
+    return false
+  }
+  if (!file || !fs.existsSync(file)) return false
   try {
     const doc = YAML.parseDocument(fs.readFileSync(file, "utf8"))
     const m = ck.match(/ltuid=(\d+)/)

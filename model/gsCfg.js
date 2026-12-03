@@ -134,9 +134,10 @@ class GsCfg {
 
   async getUserStoken(userId) {
     try {
-      let ck = YAML.parse(
-        fs.readFileSync(`plugins/${plugin}/data/yaml/${userId}.yaml`, "utf8")
-      )
+      // 走统一解析，兼容 qq.yaml 与历史的 qq-<hash>.yaml 两种命名
+      const file = this.resolveStokenFile(userId)
+      if (!file) return {}
+      let ck = YAML.parse(fs.readFileSync(file, "utf8"))
       return ck || {}
     } catch (ex) {
       return {}
@@ -203,9 +204,70 @@ class GsCfg {
     return /^\d{6,12}$/.test(str)
   }
 
+  /**
+   * 把 qq 标识安全化成可用作文件名的形式
+   *
+   * 现在 qq 不只有纯数字：QQBot 走 OpenID（纯十六进制，本身没问题），
+   * 但 guild / 群聊场景的标识可能带冒号、斜杠，这些在 Windows 上是非法文件名字符，
+   * 直接拼路径会抛异常。统一把危险字符换成下划线，保证任何标识都能落盘。
+   */
+  safeUserFile(userId) {
+    return String(userId ?? "").trim()
+      .replace(/[\\/:*?"<>|]/g, "_")
+      .replace(/\.{2,}/g, "_")
+      .replace(/^\.+/, "_")
+  }
+
+  /**
+   * 定位某个 qq 的 stoken 文件
+   *
+   * 目录里可能同时存在 `qq.yaml` 和 `qq-<后缀>.yaml` 两种命名。这里优先精确匹配，
+   * 找不到才退回带后缀的历史命名，但**只在候选唯一时**才用。
+   *
+   * 为什么候选多的时候不能随便挑一个：一个 qq 前缀下可能挂着多个不同米游社账号的
+   * 历史文件（stuid 各不相同），挑错就等于把别人的凭据当成自己的，会导致签到签错号、
+   * 甚至把别人的 stoken 换掉。宁可返回 null 让调用方提示重新绑定，也不能猜。
+   *
+   * @param {string} userId 真实的 user_id（可能是 `机器人号-OpenID` 形式）
+   * @returns {string|null} 可用路径，找不到或有歧义返回 null
+   */
+  resolveStokenFile(userId) {
+    const dir = `./plugins/${plugin}/data/yaml/`
+    const name = this.safeUserFile(userId)
+    if (!name) return null
+    const exact = `${dir}${name}.yaml`
+    if (fs.existsSync(exact)) return exact
+
+    // 历史命名：qq-<后缀>.yaml
+    let candidates
+    try {
+      candidates = fs.readdirSync(dir)
+        .filter(f => f.startsWith(`${name}-`) && f.endsWith(".yaml"))
+    } catch {
+      return null
+    }
+    if (candidates.length === 1) return `${dir}${candidates[0]}`
+    if (candidates.length > 1) {
+      // 有歧义：只记日志，不猜。调用方会当作「没有绑定」处理，用户重新扫码即可
+      Bot.logger.warn(
+        `[stoken读取] ${name} 存在 ${candidates.length} 个历史文件，无法确定归属，` +
+        `已跳过（如需恢复请重新 #扫码绑定）`
+      )
+    }
+    return null
+  }
+
+  /** 写入时应使用的路径：已存在历史命名就沿用，否则用标准名 */
+  stokenFilePath(userId) {
+    const dir = `./plugins/${plugin}/data/yaml/`
+    const name = this.safeUserFile(userId)
+    return this.resolveStokenFile(userId) || `${dir}${name}.yaml`
+  }
+
   saveBingStoken(userId, data) {
     const dir = `./plugins/${plugin}/data/yaml/`
-    let file = `${dir}${userId}.yaml`
+    // 沿用已有文件（可能是历史命名），避免新旧两套文件各存一份
+    let file = this.stokenFilePath(userId)
     if (lodash.isEmpty(data)) {
       fs.existsSync(file) && fs.unlinkSync(file)
       return

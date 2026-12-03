@@ -83,26 +83,53 @@ lodash.forEach(rule, r => {
 
 task()
 
+/**
+ * 定时任务的安全执行器
+ *
+ * scheduleJob 的回调是同步函数，里面直接调 async 函数时返回的 Promise 没人接管，
+ * 一旦抛错就变成 unhandledRejection，新版本 Node 会直接终止整个进程。
+ * 米游社接口偶发 429 / 502 是常态（error.log 里就有 Too Many Requests），
+ * 不能因为一次接口抖动把 bot 搞挂，所以统一在这里兜住，只记日志。
+ *
+ * @param {string} name 任务名，写进日志便于定位
+ * @param {Function} fn 返回 Promise 的任务函数
+ */
+function safeTask(name, fn) {
+  return function () {
+    try {
+      const ret = fn()
+      // 同步函数也可能返回 undefined，只有 thenable 才需要接 catch
+      if (ret && typeof ret.catch === "function") {
+        ret.catch(err => {
+          Bot.logger.error(`[定时任务][${name}] 执行失败：${err?.message || err}`)
+          Bot.logger.debug(`[定时任务][${name}] ${err?.stack || ""}`)
+        })
+      }
+    } catch (err) {
+      // fn 本身同步抛错的情况
+      Bot.logger.error(`[定时任务][${name}] 执行失败：${err?.message || err}`)
+    }
+  }
+}
+
 /** 定时任务 */
 async function task() {
   if (typeof test != "undefined") return
   let set = gsCfg.getfileYaml(`${_path}/plugins/xiaoyao-cvs-plugin/config/`, "config")
-  schedule.scheduleJob(set.mysBbsTime, function() {
-    if (set.ismysSign) signTask("bbs")
-  })
-  schedule.scheduleJob(set.allSignTime, function() {
-    if (set.isSign) signTask("mys")
-  })
-  schedule.scheduleJob(set.cloudSignTime, function() {
-    if (set.isCloudSign) signTask("cloud")
-  })
-  schedule.scheduleJob(set.noteTask, function() {
-    if (set.isNoteTask) DailyNoteTask()
-  })
+  schedule.scheduleJob(set.mysBbsTime, safeTask("米游币签到", () => {
+    if (set.ismysSign) return signTask("bbs")
+  }))
+  schedule.scheduleJob(set.allSignTime, safeTask("游戏签到", () => {
+    if (set.isSign) return signTask("mys")
+  }))
+  schedule.scheduleJob(set.cloudSignTime, safeTask("云原神签到", () => {
+    if (set.isCloudSign) return signTask("cloud")
+  }))
+  schedule.scheduleJob(set.noteTask, safeTask("体力推送", () => {
+    if (set.isNoteTask) return DailyNoteTask()
+  }))
   // 自动兑换码：官方前瞻直播码只在开播前后几小时存在，10 分钟检查一次足够
-  schedule.scheduleJob(set.redeemTask || "0 */10 * * * ?", function() {
-    redeemAutoTask()
-  })
+  schedule.scheduleJob(set.redeemTask || "0 */10 * * * ?", safeTask("自动兑换码", () => redeemAutoTask()))
 }
 
 export { rule }
