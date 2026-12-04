@@ -437,7 +437,10 @@ export async function redeemAutoTask() {
 }
 
 export const rule = {
-  redeemCode: {
+  // key 必须与导出的处理函数同名：adapter/index.js 的 dispatch 是
+  // `let handler = Apps[fn]`，对不上就是 handler===undefined 被静默跳过 ——
+  // 正则明明匹配、日志里却什么都没有，看起来像「指令没反应」
+  redeemCodeCmd: {
     // 只认 # * % 三种前缀，避免和「#兑换码」这类查码指令抢
     reg: "^\\s*[#*%]\\s*(?:(?:原神|星铁|星穹铁道|绝区零))?\\s*(?:使用兑换码|兑换码使用|自动兑换码)",
     describe: "使用兑换码"
