@@ -114,6 +114,9 @@ function readCodeFile(game) {
     if (!line) continue
     for (const c of line.split(/[\s,，;；、]+/)) {
       const code = c.trim().toUpperCase()
+      // 这里仍只收英数：码文件目前只有星布谷地在用，它的码都是英文数字，
+      // 而中文行内备注（写成「XBGD1204 公测码」而不是加 # 注释）会被切成片段，
+      // 放宽会把这些备注当成码去打接口
       if (/^[A-Z0-9]{2,64}$/.test(code)) out.push(code)
     }
   }

@@ -158,7 +158,11 @@ export const BATCH_MAX = 100
 function splitCodes(arg, max) {
   const codes = [...new Set(String(arg || "").toUpperCase().split(/[\s,，;；、]+/).filter(Boolean))]
   if (!codes.length || codes.length > max) return null
-  if (codes.some(c => !/^[A-Z0-9]{2,64}$/.test(c))) return null
+  if (codes.some(c => !isRealCode(c))) return null
+  // 中文码（原神国服的前瞻码就是中文）没法靠分隔符可靠切分：
+  // 一句话里有多个中文片段时，分不清哪个是码、哪个是「帮我兑一下」，
+  // 拿半句话去连打兑换接口会白等好几轮冷却。这种情况一律回用法说明
+  if (codes.length > 1 && codes.some(c => /[\u4e00-\u9fa5]/.test(c))) return null
   return codes
 }
 
@@ -200,13 +204,19 @@ function checkOk(data) {
 }
 
 /**
- * 是不是一个真的兑换码
+ * 是不是一个能拿去兑的码
  *
- * 兑换码只可能是英数。直播页在码还没放出时，会把该槽位的文案塞进 code 字段
- * （比如原神 7.3 那一期是「她所眷爱的世界」），拿「非空」当「已放出」会判错。
+ * 只排除明显不是码的内容：空串、过长、带空白换行。
+ * **不能按字母表判**：国服原神的前瞻码本身就是中文短语
+ * （7.3 那期是「她所眷爱的世界」「冰之女皇安娜丝塔夏」「冬宫侍影达妮卡」，
+ * 对应国际服的 THEWORLDSHELOVES / CRYOARCHONAFS / THEHEADMAID）。
+ * 只认英文数会把国服真码全丢光，自动兑换一整晚都拿不到码、还报「直播未放出」。
+ *
+ * 「还没到放出时间」交给槽位自带的 to_get_time 判断，与码长什么样无关。
  */
 function isRealCode(value) {
-  return /^[A-Z0-9]{2,64}$/i.test(String(value || "").trim())
+  const s = String(value || "").trim()
+  return s.length >= 2 && s.length <= 64 && !/[\s\u3000]/.test(s)
 }
 
 /** 收录时间是否在有效窗口内。允许 5 分钟时钟误差 */
@@ -348,12 +358,12 @@ async function officialCodes(game) {
   }
   if (!live) throw new Error("直播信息异常")
 
-  // 直播页自身用 is_end 判定「已结束」，remain 判断「未开播」，两者都成立时才轮询码表。
-  // 只靠 refreshCode 报 -500007 才发现结束，会白拉很多次，日志也糊
-  if (live.is_end) {
-    liveHint.set(game, { kind: "ended", nextAt: Date.now() + PROBE_ENDED })
-    throw new Error("LiveEnded:本期前瞻直播已结束，等待下一期预告")
-  }
+  // 直播已结束（is_end）：码表里通常还留着当期的码，有效期还有两三天，
+  // 只是不再更新。以前一看 is_end 就判「本期结束」并停探 6 小时，
+  // 结果是直播结束后才来兑的人（或者开播夜没赶上的人）整期都拿不到码。
+  // 所以这里只做标记，仍然照常拉一次码表，真取不到再判结束
+  const ended = !!live.is_end
+
   // remain > 0 表示直播还没开始，此时码还没放出来。
   // 这不是故障，也不是「没有码」，带上原因让上层日志能说清楚
   if (Number(live.remain) > 0) {
@@ -373,32 +383,48 @@ async function officialCodes(game) {
   // 这个参数就是窗口编号，随手传当前秒在被校验时会拿不到码
   const aligned = now - now % 20
   const query = new URLSearchParams({ version: String(live.code_ver), time: String(aligned) })
-  const data = checkOk(await requestJson(
-    `https://api-takumi-static.mihoyo.com/event/miyolive/refreshCode?${query}`,
-    { headers }
-  ))
+  let data
+  try {
+    data = checkOk(await requestJson(
+      `https://api-takumi-static.mihoyo.com/event/miyolive/refreshCode?${query}`,
+      { headers }
+    ))
+  } catch (err) {
+    // -500007：这一期的活动已经下线，码表也取不到了，可以放下等下一期了
+    if (ended || /^LiveEnded:/.test(String(err.message))) {
+      liveHint.set(game, { kind: "ended", nextAt: Date.now() + PROBE_ENDED })
+      throw new Error("LiveEnded:本期前瞻直播已结束，等待下一期预告")
+    }
+    throw err
+  }
   if (!Array.isArray(data?.code_list)) throw new Error("直播码表结构异常")
 
-  // 直播开始后、每个码放出前，refreshCode 会返回 retcode=0 但 code 为空串的占位条目，
-  // 只带 to_get_time（该码预定放出的时间）。这时候不是取码失败，是还没到时间，
-  // 必须和「真的没有码」区分开，否则自动任务里完全看不出为什么跳过。
-  //
-  // 占位内容不一定是空串：直播页有时会把槽位文案写进 code（中文），
-  // 判定必须和 normalizeCodes 用同一条规则，否则「有内容但过滤后为空」会被当成取到了码，
-  // 结果既不兑换、也不抛 NoCodeYet，自动任务整晚一声不吭。
-  const filled = data.code_list.filter(x => isRealCode(x?.code))
-  if (!filled.length) {
+  // 每个槽位自带 to_get_time（该码预定放出的时间），到点才算放出。
+  // 不能靠「码长什么样」判断有没有放出：国服原神的前瞻码本身就是中文短语，
+  // 按字母表过滤会把真码全丢掉。
+  const due = data.code_list.filter(x => {
+    if (!isRealCode(x?.code)) return false
+    const t = Number(x?.to_get_time)
+    // 接口没给时间的按已放出处理，不能因为缺一个字段就整期取不到码
+    return !Number.isFinite(t) || t <= now
+  })
+  if (!due.length) {
     const next = data.code_list
       .map(x => Number(x?.to_get_time))
       .filter(t => Number.isFinite(t) && t > now)
       .sort((a, b) => a - b)[0]
+    // 结束后码表还空着，就是本期真的没有可兑码了，别再每 10 分钟探一次
+    if (ended && !next) {
+      liveHint.set(game, { kind: "ended", nextAt: Date.now() + PROBE_ENDED })
+      throw new Error("LiveEnded:本期前瞻直播已结束，等待下一期预告")
+    }
     // 每个码都带预定放出时间，到点之前再来也是空的，先记下来省掉这段请求
     if (next) liveHint.set(game, { kind: "waiting", nextAt: next * 1000 - 60000, until: next * 1000 })
     throw new Error(`NoCodeYet:直播未放出兑换码${next ? `，预计 ${new Date(next * 1000).toLocaleString("zh-CN")} 放出` : ""}`)
   }
 
   return normalizeCodes(
-    filled.map(x => ({ code: x.code, added_at: Number(x.to_get_time) || created })),
+    due.map(x => ({ code: x.code, added_at: Number(x.to_get_time) || created })),
     now
   )
 }
