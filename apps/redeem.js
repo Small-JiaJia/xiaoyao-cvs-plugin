@@ -174,7 +174,8 @@ export async function redeemCodeCmd(e) {
   if (!cmd) return false
 
   const game = REDEEM_GAMES[cmd.game]
-  const prefix = Object.keys(PREFIX_GAME).find(k => PREFIX_GAME[k] === cmd.game)
+  // 星布谷地还没有符号前缀，指令里统一用「#游戏名」占位
+  const prefix = Object.keys(PREFIX_GAME).find(k => PREFIX_GAME[k] === cmd.game) || `#${game.name}`
   // 第二个参数 true 表示引用回复，与插件其它指令的行为保持一致
   const reply = msg => e.reply(msg, true)
 
@@ -210,7 +211,8 @@ export async function redeemCodeCmd(e) {
         `${prefix}使用兑换码：兑换近期收录的兑换码\n` +
         `${prefix}使用兑换码 兑换码：使用指定码，多个用空格分隔，最多 20 个\n` +
         `${prefix}自动兑换码开启 / 关闭 / 状态\n` +
-        `前缀：# 原神、* 星铁、% 绝区零，也可写成 ${prefix}星铁使用兑换码`
+        `前缀：# 原神、* 星铁、% 绝区零；星布谷地还没有符号前缀，写成 #星布谷地使用兑换码\n` +
+        `星布谷地目前没有可自动获取的码源，只能手动贴码`
       )
       return true
     }
@@ -226,6 +228,14 @@ export async function redeemCodeCmd(e) {
     }
 
     if (cmd.action === "on") {
+      // 星布谷地没有前瞻直播码源，开了也永远没码可兑，不如当场说清楚
+      if (!game.official) {
+        await reply(
+          `${game.name}没有可自动获取的兑换码（官方不发前瞻预告帖），只能手动兑换：\n` +
+          `${prefix}使用兑换码 你的码`
+        )
+        return true
+      }
       const subs = readSubs()
       subs[subKey(e.user_id, cmd.game)] = {
         qq: String(e.user_id),
@@ -251,6 +261,15 @@ export async function redeemCodeCmd(e) {
     inflight.add(key)
     try {
       let codes = cmd.codes
+      // 没有任何码源的游戏（目前只有星布谷地）：不带码时不必去取，
+      // 否则用户会收到「可等前瞻直播后再试」这种根本不适用的提示
+      if (!codes && !game.official && !game.source) {
+        await reply(
+          `${game.name}暂时没有可自动获取的兑换码，直接把码贴在指令后面即可：\n` +
+          `${prefix}使用兑换码 你的码`
+        )
+        return true
+      }
       if (!codes) {
         await reply(`正在获取${game.name}近期兑换码，请稍候~`)
         try {
@@ -531,8 +550,9 @@ export const rule = {
   // `let handler = Apps[fn]`，对不上就是 handler===undefined 被静默跳过 ——
   // 正则明明匹配、日志里却什么都没有，看起来像「指令没反应」
   redeemCodeCmd: {
-    // 只认 # * % 三种前缀，避免和「#兑换码」这类查码指令抢
-    reg: "^\\s*[#*%]\\s*(?:(?:原神|星铁|星穹铁道|绝区零))?\\s*(?:使用兑换码|兑换码使用|自动兑换码)",
+    // 只认 # * % 三种前缀，避免和「#兑换码」这类查码指令抢。
+    // 星布谷地还没有符号前缀，只能写游戏名（#星布谷地使用兑换码）
+    reg: "^\\s*[#*%]\\s*(?:(?:星布谷地|星布|谷地|原神|星铁|星穹铁道|绝区零))?\\s*(?:使用兑换码|兑换码使用|自动兑换码)",
     describe: "使用兑换码"
   }
 }

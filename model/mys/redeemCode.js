@@ -40,8 +40,26 @@ export const REDEEM_GAMES = {
     official: "152039148",
     source: "zzz",
     gid: 8
+  },
+  /**
+   * 星布谷地
+   *
+   * 和另外三个不是一套网关：兑换只认 POST `webExchangeCdkeyRisk`，
+   * 请求带 `x-rpc-game_biz: hyg_cn` 即可，不需要 DS / stoken。
+   * 官方号不发带 act_id 的前瞻预告，所以没有可自动抓的码源，
+   * 只能手动贴码——因此这里不配 official / gid / source。
+   */
+  hyg: {
+    key: "hyg",
+    name: "星布谷地",
+    biz: "hyg_cn",
+    host: "https://hyg-sdk.mihoyo.com",
+    style: "hyg"
   }
 }
+
+/** 星布谷地兑换网关认的 App 内嵌 webview UA，缺了容易被判成非官方来源 */
+const UA_BBS = "Mozilla/5.0 (Linux; Android 13; PJZ110) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.5735.196 Mobile Safari/537.36 miHoYoBBS/2.57.0"
 
 /** 指令前缀 → 游戏。沿用 xhh-TL 的约定，# 原神 / * 星铁 / % 绝区零 */
 export const PREFIX_GAME = { "#": "gs", "*": "sr", "%": "zzz" }
@@ -83,9 +101,11 @@ const STOP_CODES = [-1071, -1033, -1035, -100, -2016]
  */
 export function parseRedeemCommand(msg) {
   const text = String(msg || "").trim()
-  const m = text.match(/^\s*([#*%])\s*(?:(原神|星铁|星穹铁道|绝区零))?\s*(使用兑换码|兑换码使用|自动兑换码)\s*([\s\S]*)$/)
+  // 星布谷地还没定符号前缀，先只认游戏名（#星布谷地使用兑换码）。
+  // 名字里「星布谷地」「星布」「谷地」都收，长的排前面，否则「星布」会先吃掉前缀
+  const m = text.match(/^\s*([#*%])\s*(?:(星布谷地|星布|谷地|原神|星铁|星穹铁道|绝区零))?\s*(使用兑换码|兑换码使用|自动兑换码)\s*([\s\S]*)$/)
   if (!m) return null
-  const byName = { 原神: "gs", 星铁: "sr", 星穹铁道: "sr", 绝区零: "zzz" }
+  const byName = { 原神: "gs", 星铁: "sr", 星穹铁道: "sr", 绝区零: "zzz", 星布谷地: "hyg", 星布: "hyg", 谷地: "hyg" }
   const game = byName[m[2]] || PREFIX_GAME[m[1]]
   const arg = m[4].trim()
 
@@ -183,8 +203,10 @@ function cached(key, fn) {
 
 /** 社区码表兜底源。挂了只影响取码，手动指定码不受影响 */
 async function communityCodes(game) {
+  const source = REDEEM_GAMES[game].source
+  if (!source) throw new Error("该游戏没有社区码表")
   const data = await cached("community", () => requestJson("https://db.hashblen.com/codes"))
-  const rows = data?.[REDEEM_GAMES[game].source]
+  const rows = data?.[source]
   if (data.retcode !== 0 || !Array.isArray(rows)) throw new Error("社区码表结构异常")
   return normalizeCodes(rows)
 }
@@ -229,6 +251,10 @@ function hintHit(game) {
 async function officialCodes(game) {
   const g = REDEEM_GAMES[game]
   const now = Math.floor(Date.now() / 1000)
+
+  // 星布谷地没有官方前瞻直播码源（官方号从不发带 act_id 的预告帖），
+  // 当成「暂时没码」而不是故障，免得自动任务反复报警
+  if (!g.official) throw new Error("NoEvent:该游戏没有官方前瞻直播码源")
 
   const early = hintHit(game)
   if (early) throw new Error(early)
@@ -413,24 +439,74 @@ export async function getRoles(game, cookie) {
   }
 }
 
-/**
- * 兑换一个码
- *
- * 每个游戏各用自己的 operation 域名，路径都是 /common/apicdkey/api/webExchangeCdkey。
- * 国服走这里；国际服是另一套（hoyolab 域名 + *CdkeyHyl 路径），插件不处理国际服。
- */
-export async function redeemCode(game, role, cookie, code) {
-  const g = REDEEM_GAMES[game]
-  const query = new URLSearchParams({
+/** 兑换接口通用的查询串 */
+function cdkeyQuery(g, role, code) {
+  return new URLSearchParams({
     uid: String(role.game_uid),
     region: role.region,
     cdkey: code,
     game_biz: g.biz,
     lang: "zh-cn"
   })
-  const data = await requestJson(`${g.host}/common/apicdkey/api/webExchangeCdkey?${query}`, {
-    headers: { Cookie: cookie, Referer: "https://webstatic.mihoyo.com/" }
-  })
+}
+
+/**
+ * 星布谷地网关的请求头
+ *
+ * 实测这一组放行：App 内嵌 webview 的 UA + `x-rpc-app_id` / `client_type` /
+ * `x-rpc-game_biz: hyg_cn`。不需要 DS，也不需要 stoken，网页版 v2 Cookie 直接能用。
+ */
+function hygHeaders(cookie) {
+  return {
+    Cookie: cookie,
+    "User-Agent": UA_BBS,
+    Accept: "application/json",
+    "Content-Type": "application/json",
+    "x-rpc-app_id": "bll8iq97cem8",
+    "x-rpc-client_type": "5",
+    "x-rpc-game_biz": "hyg_cn",
+    "x-rpc-app_version": "2.57.0"
+  }
+}
+
+/** 星布谷地：POST Risk 入口，异常再退回 GET */
+async function exchangeHyg(g, role, cookie, code) {
+  const headers = hygHeaders(cookie)
+  try {
+    const data = await requestJson(`${g.host}/common/apicdkey/api/webExchangeCdkeyRisk`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        cdkey: code,
+        game_biz: g.biz,
+        region: role.region,
+        uid: String(role.game_uid),
+        lang: "zh-cn"
+      })
+    })
+    if (typeof data.retcode === "number") return data
+  } catch (err) {
+    // Risk 入口打盹（网关 5xx、返回非 JSON）时退回旧 GET，
+    // 不让整批兑换因为一个入口异常全废。换错 biz 会回 -1048，那种错误会照常抛给用户
+    Bot.logger.warn(`[兑换码] 星布谷地 Risk 入口异常，改走旧 GET：${err.message}`)
+  }
+  return requestJson(`${g.host}/common/apicdkey/api/webExchangeCdkey?${cdkeyQuery(g, role, code)}`, { headers })
+}
+
+/**
+ * 兑换一个码
+ *
+ * 三个老游戏各用自己的 operation 域名，路径都是 /common/apicdkey/api/webExchangeCdkey；
+ * 星布谷地单独一套（hyg-sdk + POST Risk），见 exchangeHyg。
+ * 国际服是另一套（hoyolab 域名 + *CdkeyHyl 路径），插件不处理。
+ */
+export async function redeemCode(game, role, cookie, code) {
+  const g = REDEEM_GAMES[game]
+  const data = g.style === "hyg"
+    ? await exchangeHyg(g, role, cookie, code)
+    : await requestJson(`${g.host}/common/apicdkey/api/webExchangeCdkey?${cdkeyQuery(g, role, code)}`, {
+      headers: { Cookie: cookie, Referer: "https://webstatic.mihoyo.com/" }
+    })
   if (typeof data.retcode !== "number") throw new Error("兑换结果缺少 retcode")
   Bot.logger.mark(`[兑换码] ${game}/${role.game_uid}/${code} retcode=${data.retcode} ${String(data.message || "").slice(0, 120)}`)
   return {
