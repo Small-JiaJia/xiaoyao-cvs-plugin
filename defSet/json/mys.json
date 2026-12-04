@@ -55,5 +55,13 @@
      "name": "绝区零",
      "url": "https://bbs.mihoyo.com/zzz/",
      "otherName":["绝区零","zzz"]
+  },
+  {
+     "id": "8",
+     "forumId": "48",
+     "gids": 10,
+     "name": "星布谷地",
+     "url": "https://bbs.mihoyo.com/planet/",
+     "otherName":["星布谷地","谷地","星布"]
   }
 ]

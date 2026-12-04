@@ -16,7 +16,7 @@ import { refreshCk, saveRefreshedCk, applyToUser, findStokenEntry } from './mys/
 
 const _path = process.cwd();
 const plugin = "xiaoyao-cvs-plugin"
-const nameData = ["原神", "崩坏3", "崩坏2", "未定事件簿"];
+const nameData = ["原神", "崩坏3", "崩坏2", "未定事件簿", "星布谷地"];
 
 /**
  * 扫码登录 / stoken 绑定时需要查询角色列表的游戏。
@@ -61,7 +61,7 @@ export default class user {
         Data.createDir("", this.yunPath, false)
         this.ForumData = Data.readJSON(`${_path}/plugins/xiaoyao-cvs-plugin/defSet/json`, "mys")
         this.configSign = gsCfg.getfileYaml(`${_path}/plugins/xiaoyao-cvs-plugin/config/`, "config");
-        this.configSign.signlist = this.configSign.signlist || "原神|崩坏3|崩坏2|未定事件簿|崩坏星穹铁道|绝区零".split("|")
+        this.configSign.signlist = this.configSign.signlist || "原神|崩坏3|崩坏2|未定事件簿|崩坏星穹铁道|绝区零|星布谷地".split("|")
         this.getToken = this.configSign.getToken || ''
         this.getyunToken(this.e)
     }

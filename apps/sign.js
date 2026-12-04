@@ -8,13 +8,13 @@ let ForumData = Data.readJSON(`${_path}/plugins/xiaoyao-cvs-plugin/defSet/json`,
 const GameForums = lodash.filter(ForumData, v => v.game !== false)
 export const rule = {
   sign: {
-    // 「游戏」与「米哈游」都是不限游戏的统称：前者是老写法，保留以免已经在用的用户失效。
-    // 这些签到全部走米哈游自家接口，叫「米哈游签到」更准确
-    reg: `^#*(${lodash.map(GameForums, v => v.otherName.join("|")).join("|")}|游戏|米哈游|mhy)签到$`,
+    // 「游戏」与「米游」都是不限游戏的统称：前者是老写法，保留以免已经在用的用户失效。
+    // 原先还接受「米哈游」「mhy」，已按要求移除，统一叫「米游签到」
+    reg: `^#*(${lodash.map(GameForums, v => v.otherName.join("|")).join("|")}|游戏|米游)签到$`,
     describe: "游戏内每日签到"
   },
   bbsSign: {
-    reg: "^#*(米游社|mys|社区)(原神|崩坏3|崩坏2|未定事件簿|大别野|崩坏星穹铁道|绝区零|全部)签到$",
+    reg: "^#*(米游社|mys|社区)(原神|崩坏3|崩坏2|未定事件簿|大别野|崩坏星穹铁道|绝区零|星布谷地|全部)签到$",
     describe: "米游社米游币签到（各版块共享进度，签一次即可）"
   },
   cloudSign: {
@@ -30,7 +30,7 @@ export const rule = {
     describe: "cookies获取帮助"
   },
   signTask: {
-    reg: "^#((米游币|云原神|米社(原神|崩坏3|崩坏2|未定事件簿|崩坏星穹铁道|绝区零)*))全部签到$",
+    reg: "^#((米游币|云原神|米社(原神|崩坏3|崩坏2|未定事件簿|崩坏星穹铁道|绝区零|星布谷地)*))全部签到$",
     describe: "米游币、云原神查询"
   }
 }

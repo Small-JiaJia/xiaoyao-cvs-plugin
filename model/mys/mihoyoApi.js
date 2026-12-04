@@ -350,6 +350,14 @@ export default class miHoYoApi {
 			headers.Referer = 'https://act.mihoyo.com/'
 			headers['x-rpc-signgame'] = 'zzz'
 		}
+		// 有些游戏的签到接口仍走 api-takumi，但服务端靠 x-rpc-signgame 区分是哪个游戏，
+		// 不带会被判 -500001「参数不合法」，看着像接口坏了。版块可以自己声明 signgame，
+		// 这里统一补上，不必像绝区零那样靠域名判断
+		if (board?.signgame) {
+			headers['x-rpc-signgame'] = board.signgame
+			headers.Origin = headers.Origin || 'https://act.mihoyo.com'
+			headers.Referer = headers.Referer || 'https://act.mihoyo.com/'
+		}
 		// getLtoken 等接口需要把调用方传入的 cookie 字符串注入到 Cookie 头
 		if ((type === 'getLtoken' || type === 'bbsGetCookie') && data.cookies) {
 			headers.Cookie = data.cookies.replace(/&/g, ';')

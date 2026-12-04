@@ -287,6 +287,66 @@ const boards = {
     getReferer() {
       return `https://act.mihoyo.com/`
     }
+  },
+
+  /**
+   * 星布谷地（2026-12 上线）
+   *
+   * 与其它游戏的差异：
+   * 1. biz 是 `hyg_cn`，不是 `planet_cn`——`planet` 只是米游社版块的 en_name
+   * 2. 签到接口本身在 api-takumi 上，但**必须带 `x-rpc-signgame: hyg` 请求头**，
+   *    不带会被判成参数不合法（-500001），看起来像接口坏了，实际只是少了这个头
+   * 3. 参数结构与其它游戏一致：act_id + region + uid
+   *
+   * act_id 的来源（2026-12-04 从官方签到页核对）：
+   * `https://act.mihoyo.com/planet/community/signin/index.html` 的
+   * `__SIGNIN_CONFIG_CACHE__` 里直接写着 act_id / gameId=10 / gameBiz=hyg_cn / biz=hyg，
+   * 与这里配置一致。接口路径仍是 `/event/luna/{info,sign,home}`，没有换新接口。
+   */
+  planet: {
+    forumid: 48,
+    key: "planet",
+    name: "星布谷地",
+    biz: "hyg_cn",
+    osbiz: "hyg_global",
+    actid: "e202611241658231",
+    url: "https://bbs.mihoyo.com/planet/",
+    signgame: "hyg",
+    signUrl(data, type, api) {
+      let dataUrl = {}
+      switch (type) {
+        case "isSign":
+          dataUrl = {
+            url: `${api}/event/luna/info`,
+            query: `lang=zh-cn&region=${data.region}&act_id=${this.actid}&uid=${data.game_uid}`
+          }
+          break
+        case "sign":
+          dataUrl = {
+            url: `${api}/event/luna/sign`,
+            body: {
+              lang: "zh-cn",
+              region: data.region,
+              act_id: this.actid,
+              uid: data.game_uid
+            }
+          }
+          break
+        case "home":
+          dataUrl = {
+            url: `${api}/event/luna/home`,
+            query: `lang=zh-cn&act_id=${this.actid}`
+          }
+          break
+      }
+      dataUrl.types = "sign"
+      return dataUrl
+    },
+    getReferer() {
+      // 星布谷地是首页那套「新版签到页」，页面地址带 act_id；
+      // 旧游戏仍是 webstatic 上的独立页面
+      return `https://act.mihoyo.com/planet/community/signin/index.html?act_id=${this.actid}`
+    }
   }
 }
 export default {
