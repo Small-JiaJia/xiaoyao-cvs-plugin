@@ -704,7 +704,10 @@ export default class user {
                             continue;
                         }
                         let data = dataUid[uuId]
-                        let user_id = data.userId * 1;
+                        // user_id 不能 Number()：QQBot 适配器下它是 `102053821-xxxx` 形态的
+                        // openid，转数字会变 NaN，于是 yaml 按 `NaN.yaml` 查不到任何记录，
+                        // miHoYoApi 拼不出 stuid/stoken/mid，签到请求退回旧 ck → 固定 -100
+                        let user_id = data.userId;
                         let e = {
                             user_id,
                             isTask: true,
@@ -714,7 +717,10 @@ export default class user {
                             uid: uuId
                         };
                         counts++;
-                        e.cookie = `stuid=${data.stuid};stoken=${data.stoken};ltoken=${data.ltoken};`;
+                        // 状态查询走旧 ck（ltuid+ltoken 就够），签到请求会自动换成
+                        // stuid/stoken/mid 形态；这里若塞 stoken 形态，查询会先被判
+                        // 未登录、白白触发一次 ck 自愈（每天每账号多一次换 ck 和写盘）
+                        e.cookie = `ltuid=${data.stuid};ltoken=${data.ltoken};`;
                         Bot.logger.mark(`[米游币签到][第${counts}个]正在为qq${user_id}：uid:${uuId}签到中...`);
                         e.msg = "全部"
                         e.reply = (msg) => {

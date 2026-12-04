@@ -379,9 +379,15 @@ export default class miHoYoApi {
 		switch (type) {
 			case "bbs":
 				header = {
-					// this.cookies 依赖 e.uid 从 yaml 查到记录；自动签到等流程的 e 只有 user_id 时
-					// 会拼出 Cookie: undefined，请求被当作未登录。这里退回调用方给的 e.cookie
-					'Cookie': this.cookies || this.e?.cookie || this.cookie,
+					// 米游币这两个接口认的凭据不是同一套（2026-12 服务端调整后）：
+					//   状态查询 GET 认 ltoken / cookie_token（旧 ck，`this.cookie`）
+					//   签到 POST  只认 stuid=..;stoken=..;mid=..（`this.cookies`，
+					//              App 端拼 stoken 会话用的就是这三个键）
+					// 两者混用都固定 -100：拿 stoken 形态查状态被判未登录，
+					// 拿旧 ck 去签到同样被判未登录，光看错误码分不出来，只能按请求方向选
+					'Cookie': sign
+						? (this.cookies || this.e?.cookie || this.cookie)
+						: (this.cookie || this.cookies || this.e?.cookie),
 					"x-rpc-channel": "miyousheluodi",
 					"x-rpc-auto_test": true,
 					'x-rpc-device_id': dev.device_id,
@@ -585,10 +591,38 @@ export default class miHoYoApi {
 				ck = datalist
 				gsCfg.saveBingStoken(this.e.user_id, datalist)
 			}
-			return ck[this.e.uid] || {}
+			const hit = ck[this.e.uid] || {}
+			// 兜底：e.user_id 形态不对时（比如被 Number() 成 NaN，去读 NaN.yaml）这里会
+			// 静默返回空对象，签到请求随即退回旧 ck → 固定 -100「登录失效」，
+			// 而日志里只看到「登录失效」，很难反推到 user_id 上。按游戏 uid 反查一次
+			return hit?.stoken ? hit : (this.findStokenByUid(this.e.uid) || hit)
 		} catch (error) {
 			return {}
 		}
+	}
+
+	/**
+	 * 按游戏 uid 在所有 yaml 里反查凭据记录
+	 * 仅在上面的主路径查不到时兜底用，正常流程不会走到
+	 * @param {string|number} uid 游戏 uid（yaml 里每个游戏的键）
+	 */
+	findStokenByUid(uid) {
+		if (!uid) return null
+		try {
+			for (const file of fs.readdirSync(yamlDataUrl)) {
+				if (!file.endsWith(".yaml")) continue
+				let rec
+				try {
+					rec = YAML.parse(fs.readFileSync(`${yamlDataUrl}/${file}`, "utf-8"))
+				} catch {
+					continue
+				}
+				if (rec?.[uid]?.stoken) return rec[uid]
+			}
+		} catch (error) {
+			// 目录不可读就当没找到，不影响主流程
+		}
+		return null
 	}
 	//社区签到ds
 	getDs2(q = "", b, salt) {
