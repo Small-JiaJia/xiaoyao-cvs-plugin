@@ -473,116 +473,120 @@ export default class user {
             return false
         }
         mysTask = true;
-        let userIdkeys = Object.keys(userIdList);
-        let tips = ['开始米社签到任务']
-        let time = userIdkeys.length * 25 + 5 + (userIdkeys.length / 3 * 60)
-        let finishTime = moment().add(time, 's').format('MM-DD HH:mm:ss')
-        tips.push(`\n签到用户：${userIdkeys.length}个`)
-        tips.push(`\n预计需要：${this.countTime(time)}`)
-        if (time > 120) {
-            tips.push(`\n完成时间：${finishTime}`)
-        }
-        Bot.logger.mark(`签到用户:${userIdkeys.length}个，预计需要${this.countTime(time)} ${finishTime} 完成`)
-        if (mul) {
-            await this.e.reply(tips)
-            if (this.e.msg.includes('force')) this.force = true
-        } else {
-            await utils.relpyPrivate(await gsCfg.getMasterQQ(), tips)
-            await utils.sleepAsync(lodash.random(1, 20) * 1000)
-        }
-        let _reply = e.reply
-        let msg = e?.msg;
-        //暂时先这样吧，等有空再优化~
-        this.allSign = {
-            findModel: ["崩坏3", "崩坏2", '原神', '未定事件簿', '崩坏星穹铁道'],
-            "崩坏3": {
-                bindGame: 0,
-                sign: 0,
-                isSign: 0,
-                error: 0,
-            },
-            "崩坏2": {
-                bindGame: 0,
-                sign: 0,
-                isSign: 0,
-                error: 0,
-            },
-            "原神": {
-                bindGame: 0,
-                sign: 0,
-                isSign: 0,
-                error: 0,
-            },
-            "未定事件簿": {
-                bindGame: 0,
-                sign: 0,
-                isSign: 0,
-                error: 0,
-            },
-            "崩坏星穹铁道": {
-                bindGame: 0,
-                sign: 0,
-                isSign: 0,
-                error: 0,
-            },
-            // 绝区零：mys.json 里有这个版块，签到指令也支持，
-            // 缺少计数桶时 allSign[forum.name] 是 undefined，会在 multiSign 里直接抛错。
-            // 这里只补桶、不放进 findModel，推送内容维持原样
-            "绝区零": {
-                bindGame: 0,
-                sign: 0,
-                isSign: 0,
-                error: 0,
-            },
-            sendReply() {
-                let msg = ""
-                for (let item of this.findModel) {
-                    msg +=
-                        `**${item}**\n已签：${this[item].isSign}\n签到成功：${this[item].sign}\n未绑定信息：${this[item].bindGame}\n签到失败异常：${this[item].error}\n`
-                }
-                return msg
+        try {
+            let userIdkeys = Object.keys(userIdList);
+            let tips = ['开始米社签到任务']
+            let time = userIdkeys.length * 25 + 5 + (userIdkeys.length / 3 * 60)
+            let finishTime = moment().add(time, 's').format('MM-DD HH:mm:ss')
+            tips.push(`\n签到用户：${userIdkeys.length}个`)
+            tips.push(`\n预计需要：${this.countTime(time)}`)
+            if (time > 120) {
+                tips.push(`\n完成时间：${finishTime}`)
             }
-        }
-        for (let qq of userIdkeys) {
-            let user_id = qq.replace(/\s+(?:n$)?/gi, '');
-            let ltuid=userIdList[qq]?.ltuid
-            let e = {
-                user_id,
-                qq: user_id,
-                isTask: true,
-                uid: userIdList[qq].uid,
-                cookie: userIdList[qq].cookie || userIdList[qq].ck,
-            };
-            if (msg) {
-                e.msg = msg.replace(/全部|签到|米社/g, "");
+            Bot.logger.mark(`签到用户:${userIdkeys.length}个，预计需要${this.countTime(time)} ${finishTime} 完成`)
+            if (mul) {
+                await this.e.reply(tips)
+                if (this.e.msg.includes('force')) this.force = true
             } else {
-                e.msg = "全部"
+                await utils.relpyPrivate(await gsCfg.getMasterQQ(), tips)
+                await utils.sleepAsync(lodash.random(1, 20) * 1000)
             }
-            Bot.logger.mark(`正在为qq:${user_id},通行证id:${ltuid}米社签到中...`);
+            let _reply = e.reply
+            let msg = e?.msg;
+            //暂时先这样吧，等有空再优化~
+            this.allSign = {
+                findModel: ["崩坏3", "崩坏2", '原神', '未定事件簿', '崩坏星穹铁道'],
+                "崩坏3": {
+                    bindGame: 0,
+                    sign: 0,
+                    isSign: 0,
+                    error: 0,
+                },
+                "崩坏2": {
+                    bindGame: 0,
+                    sign: 0,
+                    isSign: 0,
+                    error: 0,
+                },
+                "原神": {
+                    bindGame: 0,
+                    sign: 0,
+                    isSign: 0,
+                    error: 0,
+                },
+                "未定事件簿": {
+                    bindGame: 0,
+                    sign: 0,
+                    isSign: 0,
+                    error: 0,
+                },
+                "崩坏星穹铁道": {
+                    bindGame: 0,
+                    sign: 0,
+                    isSign: 0,
+                    error: 0,
+                },
+                // 绝区零：mys.json 里有这个版块，签到指令也支持，
+                // 缺少计数桶时 allSign[forum.name] 是 undefined，会在 multiSign 里直接抛错。
+                // 这里只补桶、不放进 findModel，推送内容维持原样
+                "绝区零": {
+                    bindGame: 0,
+                    sign: 0,
+                    isSign: 0,
+                    error: 0,
+                },
+                sendReply() {
+                    let msg = ""
+                    for (let item of this.findModel) {
+                        msg +=
+                            `**${item}**\n已签：${this[item].isSign}\n签到成功：${this[item].sign}\n未绑定信息：${this[item].bindGame}\n签到失败异常：${this[item].error}\n`
+                    }
+                    return msg
+                }
+            }
+            for (let qq of userIdkeys) {
+                let user_id = qq.replace(/\s+(?:n$)?/gi, '');
+                let ltuid=userIdList[qq]?.ltuid
+                let e = {
+                    user_id,
+                    qq: user_id,
+                    isTask: true,
+                    uid: userIdList[qq].uid,
+                    cookie: userIdList[qq].cookie || userIdList[qq].ck,
+                };
+                if (msg) {
+                    e.msg = msg.replace(/全部|签到|米社/g, "");
+                } else {
+                    e.msg = "全部"
+                }
+                Bot.logger.mark(`正在为qq:${user_id},通行证id:${ltuid}米社签到中...`);
 
-            this.e = e;
-            let res = await this.multiSign(this.getDataList(e.msg));
-            Bot.logger.mark(`${res.message}`)
-            e.reply = (msg) => {
-                if (!isAllSign || mul) {
-                    return;
-                }
-                if (msg.includes("OK")) {
-                    utils.relpyPrivate(user_id, msg + "\n自动签到成功");
-                }
-            };
-            e.reply(res.message)
-            this.e.reply(res.message)
-            await utils.sleepAsync(15000);
+                this.e = e;
+                let res = await this.multiSign(this.getDataList(e.msg));
+                Bot.logger.mark(`${res.message}`)
+                e.reply = (msg) => {
+                    if (!isAllSign || mul) {
+                        return;
+                    }
+                    if (msg.includes("OK")) {
+                        utils.relpyPrivate(user_id, msg + "\n自动签到成功");
+                    }
+                };
+                e.reply(res.message)
+                this.e.reply(res.message)
+                await utils.sleepAsync(15000);
+            }
+            msg = `米社签到任务完成\n` + this.allSign.sendReply()
+            Bot.logger.mark(msg);
+            if (mul) {
+                _reply(msg)
+            } else {
+                await utils.relpyPrivate(await gsCfg.getMasterQQ(), msg)
+            }
+        } finally {
+            // 必须放在 finally：中途抛错时也要释放锁，否则后续签到会被一直拦住
+            mysTask = false;
         }
-        msg = `米社签到任务完成\n` + this.allSign.sendReply()
-        Bot.logger.mark(msg);
-        if (mul) {
-            _reply(msg)
-        } else {
-            await utils.relpyPrivate(await gsCfg.getMasterQQ(), msg)
-        }
-        mysTask = false;
     }
 
     async cloudTask(e = "") {
@@ -612,38 +616,42 @@ export default class user {
             await utils.sleepAsync(lodash.random(1, 20) * 1000)
         }
         cloudTask = true;
-        let _reply = e.reply
-        for (let qq of userIdList) {
-            let user_id = qq;
-            let e = {
-                user_id,
-                qq,
-                isTask: true
-            };
-            Bot.logger.mark(`正在为qq${user_id}云原神签到中...`);
-            e.msg = "全部"
-            e.reply = (msg) => {
-                if (!isCloudSignMsg || mul) {
-                    return;
-                }
-                if (msg.includes("领取奖励")) {
-                    utils.relpyPrivate(qq, msg + "\n云原神自动签到成功");
-                }
-            };
-            this.e = e
-            await this.getyunToken(e)
-            let res = await this.cloudSign();
-            this.e.reply(res.message)
-            await utils.sleepAsync(10000);
+        try {
+            let _reply = e.reply
+            for (let qq of userIdList) {
+                let user_id = qq;
+                let e = {
+                    user_id,
+                    qq,
+                    isTask: true
+                };
+                Bot.logger.mark(`正在为qq${user_id}云原神签到中...`);
+                e.msg = "全部"
+                e.reply = (msg) => {
+                    if (!isCloudSignMsg || mul) {
+                        return;
+                    }
+                    if (msg.includes("领取奖励")) {
+                        utils.relpyPrivate(qq, msg + "\n云原神自动签到成功");
+                    }
+                };
+                this.e = e
+                await this.getyunToken(e)
+                let res = await this.cloudSign();
+                this.e.reply(res.message)
+                await utils.sleepAsync(10000);
+            }
+            let msg = `云原神签到任务完成`
+            Bot.logger.mark(msg);
+            if (mul) {
+                _reply(msg)
+            } else {
+                await utils.relpyPrivate(await gsCfg.getMasterQQ(), msg)
+            }
+        } finally {
+            // 必须放在 finally：中途抛错时也要释放锁，否则后续签到会被一直拦住
+            cloudTask = false;
         }
-        let msg = `云原神签到任务完成`
-        Bot.logger.mark(msg);
-        if (mul) {
-            _reply(msg)
-        } else {
-            await utils.relpyPrivate(await gsCfg.getMasterQQ(), msg)
-        }
-        cloudTask = false;
     }
 
     countTime(time) {
@@ -685,57 +693,61 @@ export default class user {
             await utils.sleepAsync(lodash.random(1, 20) * 1000)
         }
         bbsTask = true;
-        let _reply = e.reply
-        let counts = 0;
-        //获取需要签到的用户
-        for (let dataUid of stoken) {
-            for (let uuId in dataUid) {
-                try {
-                    if (uuId[0] * 1 > 5) {
-                        continue;
+        try {
+            let _reply = e.reply
+            let counts = 0;
+            //获取需要签到的用户
+            for (let dataUid of stoken) {
+                for (let uuId in dataUid) {
+                    try {
+                        if (uuId[0] * 1 > 5) {
+                            continue;
+                        }
+                        let data = dataUid[uuId]
+                        let user_id = data.userId * 1;
+                        let e = {
+                            user_id,
+                            isTask: true,
+                            // 必须带上 uid：miHoYoApi 靠 uid 从 yaml 查 → 拼 this.cookies，
+                            // BBS 签到请求头用的就是它。原先只在下面拼 e.cookie，
+                            // 一旦 uid 缺失，请求就会以 Cookie: undefined 发出
+                            uid: uuId
+                        };
+                        counts++;
+                        e.cookie = `stuid=${data.stuid};stoken=${data.stoken};ltoken=${data.ltoken};`;
+                        Bot.logger.mark(`[米游币签到][第${counts}个]正在为qq${user_id}：uid:${uuId}签到中...`);
+                        e.msg = "全部"
+                        e.reply = (msg) => {
+                            //关闭签到消息推送
+                            if (!isPushSign || mul) {
+                                return;
+                            }
+                            if (msg.includes("OK")) { //签到成功并且不是已签到的才推送
+                                utils.relpyPrivate(user_id, msg + "uid:" + uuId + "\n自动签到成功");
+                            }
+                        };
+                        this.e = e;
+                        //await 代表同步 你可以尝试去除await以进行优化速度
+                        let res = await this.getbbsSign(this.ForumData);
+                        e.reply(res.message)
+                        await utils.sleepAsync(10000);
+                    } catch (error) {
+                        logger.error(`米游币签到报错：` + error)
                     }
-                    let data = dataUid[uuId]
-                    let user_id = data.userId * 1;
-                    let e = {
-                        user_id,
-                        isTask: true,
-                        // 必须带上 uid：miHoYoApi 靠 uid 从 yaml 查 → 拼 this.cookies，
-                        // BBS 签到请求头用的就是它。原先只在下面拼 e.cookie，
-                        // 一旦 uid 缺失，请求就会以 Cookie: undefined 发出
-                        uid: uuId
-                    };
-                    counts++;
-                    e.cookie = `stuid=${data.stuid};stoken=${data.stoken};ltoken=${data.ltoken};`;
-                    Bot.logger.mark(`[米游币签到][第${counts}个]正在为qq${user_id}：uid:${uuId}签到中...`);
-                    e.msg = "全部"
-                    e.reply = (msg) => {
-                        //关闭签到消息推送
-                        if (!isPushSign || mul) {
-                            return;
-                        }
-                        if (msg.includes("OK")) { //签到成功并且不是已签到的才推送
-                            utils.relpyPrivate(user_id, msg + "uid:" + uuId + "\n自动签到成功");
-                        }
-                    };
-                    this.e = e;
-                    //await 代表同步 你可以尝试去除await以进行优化速度
-                    let res = await this.getbbsSign(this.ForumData);
-                    e.reply(res.message)
-                    await utils.sleepAsync(10000);
-                } catch (error) {
-                    logger.error(`米游币签到报错：` + error)
-                }
 
+                }
             }
+            let msg = `米社米币签到任务完成`
+            Bot.logger.mark(msg);
+            if (mul) {
+                _reply(msg)
+            } else {
+                await utils.relpyPrivate(await gsCfg.getMasterQQ(), msg)
+            }
+        } finally {
+            // 必须放在 finally：中途抛错时也要释放锁，否则后续签到会被一直拦住
+            bbsTask = false;
         }
-        let msg = `米社米币签到任务完成`
-        Bot.logger.mark(msg);
-        if (mul) {
-            _reply(msg)
-        } else {
-            await utils.relpyPrivate(await gsCfg.getMasterQQ(), msg)
-        }
-        bbsTask = false;
     }
 
     async bbsGeetest() {
