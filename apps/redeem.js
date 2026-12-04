@@ -262,14 +262,30 @@ export async function redeemCodeCmd(e) {
     }
 
     if (cmd.action === "usage") {
+      const lines = [
+        `${prefix}使用兑换码：兑换近期收录的兑换码`,
+        `${prefix}使用兑换码 兑换码：使用指定码，多个用空格分隔，最多 20 个`,
+        `${prefix}自动兑换码开启 / 关闭 / 状态`
+      ]
+      // 一键只给星布谷地，别家没这需求，也就不在别家的用法里出现
+      if (cmd.game === "hyg") {
+        lines.splice(2, 0,
+          `${prefix}一键使用兑换码：把本地码文件里的码全部试一遍`,
+          `${prefix}一键使用兑换码 码1 码2：顺手把新码存进码文件再一起试`)
+      }
+      lines.push(`前缀：# 原神、* 星铁、% 绝区零；星布谷地还没有符号前缀，写成 #星布谷地使用兑换码`)
+      if (cmd.game === "hyg") {
+        lines.push(`码文件在 data/redeem/codes-hyg.txt，一行一个码，# 后面可以写备注`)
+      }
+      await reply(lines.join("\n"))
+      return true
+    }
+
+    // 一键是给星布谷地临时加的：另外三家有官方前瞻码源，不需要攒码逐个试
+    if (cmd.action === "batch-rejected") {
       await reply(
-        `${prefix}使用兑换码：兑换近期收录的兑换码\n` +
-        `${prefix}使用兑换码 兑换码：使用指定码，多个用空格分隔，最多 20 个\n` +
-        `${prefix}一键使用兑换码：把攒在本地码文件里的码全部试一遍\n` +
-        `${prefix}一键使用兑换码 码1 码2：顺手把新码存进码文件再一起试\n` +
-        `${prefix}自动兑换码开启 / 关闭 / 状态\n` +
-        `前缀：# 原神、* 星铁、% 绝区零；星布谷地还没有符号前缀，写成 #星布谷地使用兑换码\n` +
-        `码文件在 data/redeem/codes-游戏代码.txt，一行一个码，# 后面可以写备注`
+        `一键使用兑换码只用于星布谷地，写成 #星布谷地一键使用兑换码\n` +
+        `${game.name}有官方前瞻码源，用 ${prefix}使用兑换码 直接兑换即可`
       )
       return true
     }
@@ -593,8 +609,13 @@ export async function redeemAutoTask() {
             // 按状态名去重，不能拿 why 整句当键：里面「约 N 小时后」每小时都在变，
             // 用整句等于每小时都判成一次状态切换，还是每小时刷一行
             const kind = idleKind(err)
-            if (idleState.get(sub.game) !== kind) {
-              idleState.set(sub.game, kind)
+            const prev = idleState.get(sub.game)
+            // 直播已开始但码还没放出时，状态会一直停在 NoCodeYet；
+            // 光按「状态变化」去重的话，后台整晚没有任何输出，看着像卡死。
+            // 这种情况半小时补一条心跳，一个开播夜最多三四行
+            const stale = prev && kind === "NoCodeYet" && Date.now() - prev.at > 30 * 60000
+            if (!prev || prev.kind !== kind || stale) {
+              idleState.set(sub.game, { kind, at: Date.now() })
               Bot.logger.mark(`[兑换码] 自动兑换（${sub.game}）：${why}`)
             }
           } else throw err

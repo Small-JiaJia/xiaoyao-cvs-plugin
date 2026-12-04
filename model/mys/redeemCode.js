@@ -129,7 +129,10 @@ export function parseRedeemCommand(msg) {
   }
 
   // 一键：不带码就翻本地码文件，带了码顺手存进去，下次不用再贴
+  // 只给星布谷地用。另外三家有官方前瞻码源，本来就能自动拿码，
+  // 攒一堆来路不明的码逐个试反而是负担
   if (m[3] === "一键使用兑换码") {
+    if (game !== "hyg") return { game, action: "batch-rejected" }
     if (!arg) return { game, action: "batch", codes: null }
     const codes = splitCodes(arg, BATCH_MAX)
     return codes ? { game, action: "batch", codes } : { game, action: "usage" }
@@ -194,6 +197,16 @@ function checkOk(data) {
   return data.data
 }
 
+/**
+ * 是不是一个真的兑换码
+ *
+ * 兑换码只可能是英数。直播页在码还没放出时，会把该槽位的文案塞进 code 字段
+ * （比如原神 7.3 那一期是「她所眷爱的世界」），拿「非空」当「已放出」会判错。
+ */
+function isRealCode(value) {
+  return /^[A-Z0-9]{2,64}$/i.test(String(value || "").trim())
+}
+
 /** 收录时间是否在有效窗口内。允许 5 分钟时钟误差 */
 function isRecent(time, now) {
   const t = Number(time)
@@ -205,7 +218,7 @@ export function normalizeCodes(rows, now = Math.floor(Date.now() / 1000)) {
   const codes = new Map()
   for (const row of rows || []) {
     const code = String(row?.code || "").trim().toUpperCase()
-    if (!/^[A-Z0-9]{2,64}$/.test(code)) continue
+    if (!isRealCode(code)) continue
     if (PERMANENT_CODES.has(code)) continue
     if (!isRecent(row.added_at, now)) continue
     if (!codes.has(code)) codes.set(code, { code, added_at: Number(row.added_at) })
@@ -367,7 +380,11 @@ async function officialCodes(game) {
   // 直播开始后、每个码放出前，refreshCode 会返回 retcode=0 但 code 为空串的占位条目，
   // 只带 to_get_time（该码预定放出的时间）。这时候不是取码失败，是还没到时间，
   // 必须和「真的没有码」区分开，否则自动任务里完全看不出为什么跳过。
-  const filled = data.code_list.filter(x => String(x?.code || "").trim())
+  //
+  // 占位内容不一定是空串：直播页有时会把槽位文案写进 code（中文），
+  // 判定必须和 normalizeCodes 用同一条规则，否则「有内容但过滤后为空」会被当成取到了码，
+  // 结果既不兑换、也不抛 NoCodeYet，自动任务整晚一声不吭。
+  const filled = data.code_list.filter(x => isRealCode(x?.code))
   if (!filled.length) {
     const next = data.code_list
       .map(x => Number(x?.to_get_time))
