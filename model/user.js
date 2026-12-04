@@ -163,6 +163,13 @@ export default class user {
             if (!(this.configSign.signlist.includes(forum.name))) {
                 continue;
             }
+            // 计数桶比版块少一个，下面 allSign[forum.name].x++ 就会抛
+            // 「Cannot read properties of undefined」并打断整个签到任务
+            // （06:15 那次就是这样：星布谷地的桶没跟上，所有账号一个都没签成）。
+            // 这里按需补桶，以后再新版块也不会因为漏加桶而崩
+            if (this.allSign && !this.allSign[forum.name]) {
+                this.allSign[forum.name] = { bindGame: 0, sign: 0, isSign: 0, error: 0 }
+            }
             let res
             try {
                 message += `**${forum.name}**\n`
@@ -530,6 +537,15 @@ export default class user {
                 // 缺少计数桶时 allSign[forum.name] 是 undefined，会在 multiSign 里直接抛错。
                 // 这里只补桶、不放进 findModel，推送内容维持原样
                 "绝区零": {
+                    bindGame: 0,
+                    sign: 0,
+                    isSign: 0,
+                    error: 0,
+                },
+                // 星布谷地同理：mys.json 加了版块，桶没跟上，
+                // 06:15 那次整个签到任务就是在这里抛
+                // 「Cannot read properties of undefined (reading 'error')」→ 全部账号都没签
+                "星布谷地": {
                     bindGame: 0,
                     sign: 0,
                     isSign: 0,
