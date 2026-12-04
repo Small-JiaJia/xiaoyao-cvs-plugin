@@ -8,9 +8,9 @@ let ForumData = Data.readJSON(`${_path}/plugins/xiaoyao-cvs-plugin/defSet/json`,
 const GameForums = lodash.filter(ForumData, v => v.game !== false)
 export const rule = {
   sign: {
-    // 「游戏」与「米游」都是不限游戏的统称：前者是老写法，保留以免已经在用的用户失效。
-    // 原先还接受「米哈游」「mhy」，已按要求移除，统一叫「米游签到」
-    reg: `^#*(${lodash.map(GameForums, v => v.otherName.join("|")).join("|")}|游戏|米游)签到$`,
+    // 不限游戏的统称只认「米游签到」；「游戏」「米哈游」「mhy」三种旧写法都已移除，
+    // 单游戏签到（#原神签到、#星布谷地签到 等）不受影响
+    reg: `^#*(${lodash.map(GameForums, v => v.otherName.join("|")).join("|")}|米游)签到$`,
     describe: "游戏内每日签到"
   },
   bbsSign: {

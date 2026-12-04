@@ -119,7 +119,7 @@ async function task() {
   schedule.scheduleJob(set.mysBbsTime, safeTask("米游币签到", () => {
     if (set.ismysSign) return signTask("bbs")
   }))
-  schedule.scheduleJob(set.allSignTime, safeTask("游戏签到", () => {
+  schedule.scheduleJob(set.allSignTime, safeTask("米游签到", () => {
     if (set.isSign) return signTask("mys")
   }))
   schedule.scheduleJob(set.cloudSignTime, safeTask("云原神签到", () => {
