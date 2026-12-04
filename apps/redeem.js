@@ -35,6 +35,15 @@ const sleep = ms => new Promise(r => setTimeout(r, ms))
 
 /** 同一用户同一游戏的兑换进行中标记，避免连点重复发起 */
 const inflight = new Set()
+
+/**
+ * 每个游戏上次记录过的「暂时没码」状态
+ *
+ * 前瞻没开播、直播已结束这类情况一天要持续十几个小时，每 10 分钟记一行
+ * 「约 3 小时后」只会把日志刷满。这里只记状态的变化：
+ * NotStarted → NoCodeYet → 取到码，每切换一次才写一行。
+ */
+const idleState = new Map()
 /** 自动任务是否正在跑，避免上一轮没结束又起一轮 */
 let autoRunning = false
 
@@ -337,7 +346,17 @@ async function exchangeAll({ e, game, cookie, codes, subscription = null }) {
         }), { EX: SEEN_TTL })
       }
 
-      lines.push(`${role.nickname || ltuid}（${ltuid}）· ${code}：${result.msg}`)
+      // 自动任务里「还有重试机会的非终结失败」先不推送：
+      // 网络抖动、接口冷却、风控这类问题下一轮大概率自己好，
+      // 每轮都推一条「兑换失败」等于给用户刷屏，等有结论了再说。
+      // 凭据失效（result.stop）例外——那是账号级问题，必须让用户知道
+      const quiet = !!subscription && !result.stop &&
+        !isTerminal(result.retcode) && tried + 1 < MAX_ATTEMPTS
+      if (quiet) {
+        Bot.logger.mark(`[兑换码] ${game}/${ltuid}/${code} 暂时失败（${result.retcode}），稍后重试`)
+      } else {
+        lines.push(`${role.nickname || ltuid}（${ltuid}）· ${code}：${result.msg}`)
+      }
       // 凭据失效或频率异常，这个账号剩下的码不用再试
       if (result.stop) break
     }
@@ -350,6 +369,33 @@ async function report(reply, gameName, lines) {
   if (!lines.length) return
   for (let i = 0; i < lines.length; i += 12) {
     await reply(`${gameName}兑换结果：\n${lines.slice(i, i + 12).join("\n")}`)
+  }
+}
+
+/**
+ * 同一目标（同群 / 同私聊）的多个订阅合并成尽量少的消息
+ *
+ * 一个群里有 N 个人开了自动兑换，放码时会各推一条几乎一样的消息，
+ * 群里直接刷屏。这里按「账号块」拼起来统一发，块头不会被拆到两条消息里。
+ */
+async function reportAggregated(target, blocks) {
+  const chunks = []
+  let cur = []
+  for (const b of blocks) {
+    const rows = [`${b.game} · ${b.qq}`, ...b.lines.map(l => `  ${l}`)]
+    // 单块超过 14 行时只好拆，正常不会碰到
+    if (cur.length && cur.length + rows.length > 14) {
+      chunks.push(cur)
+      cur = []
+    }
+    cur.push(...rows)
+  }
+  if (cur.length) chunks.push(cur)
+
+  const head = blocks.length > 1 ? `自动兑换码 · ${blocks.length} 个账号` : "自动兑换码"
+  for (let i = 0; i < chunks.length; i++) {
+    const title = i === 0 ? head : `${head}（续）`
+    await target.sendMsg(`${title}\n${chunks[i].join("\n")}`)
   }
 }
 
@@ -371,6 +417,26 @@ export async function redeemAutoTask() {
   if (!entries.length) return
 
   autoRunning = true
+  /** 同一目标的结果先收着，跑完统一发：群里多人订阅时不会一人一条 */
+  const pending = new Map()
+  /**
+   * 本轮取码结果按游戏缓存：同一游戏有多份订阅时只请求一次。
+   * 取码模块的 5 分钟缓存只缓存成功结果，失败会清掉，所以这里得自己兜一层，
+   * 否则同游戏 N 份订阅就会并发打 N 次、日志也跟着刷 N 行。
+   */
+  const codeCache = new Map()
+  const codesFor = async (game) => {
+    if (!codeCache.has(game)) {
+      try {
+        codeCache.set(game, { codes: (await getAutoCodes(game)).map(x => x.code) })
+      } catch (err) {
+        codeCache.set(game, { err })
+      }
+    }
+    const hit = codeCache.get(game)
+    if (hit.err) throw hit.err
+    return hit.codes
+  }
   try {
     for (const [key, sub] of entries) {
       if (!sub?.qq || !REDEEM_GAMES[sub.game]) continue
@@ -380,14 +446,23 @@ export async function redeemAutoTask() {
       try {
         let codes
         try {
-          codes = (await getAutoCodes(sub.game)).map(x => x.code)
+          codes = await codesFor(sub.game)
         } catch (err) {
-          // 直播没开播 / 还没到放码时间都是常态，不是故障，用小日志记一下就好
-          if (isIdleError(err)) Bot.logger.mark(`[兑换码] 自动兑换（${sub.game}）暂无可兑码：${idleReason(err)}`)
-          else throw err
+          // 直播没开播 / 还没到放码时间都是常态，不是故障。
+          // 但这类状态会持续十几个小时，每轮都记一行「约 3 小时后」等于刷日志，
+          // 所以只在状态切换时记一次（NotStarted → NoCodeYet → 取到码）
+          if (isIdleError(err)) {
+            const why = idleReason(err)
+            const kind = why.split(/[：:]/)[0]
+            if (idleState.get(sub.game) !== kind) {
+              idleState.set(sub.game, kind)
+              Bot.logger.mark(`[兑换码] 自动兑换（${sub.game}）：${why}`)
+            }
+          } else throw err
           continue
         }
         if (!codes.length) continue
+        idleState.delete(sub.game)
 
         const bot = Bot[sub.bot] || (String(Bot.uin) === String(sub.bot) ? Bot : null)
         if (!bot) {
@@ -425,10 +500,22 @@ export async function redeemAutoTask() {
         })
         // 用户可能在兑换途中关掉了订阅，此时不再推送
         if (lines.length && readSubs()[key]) {
-          await report(msg => target.sendMsg(`自动兑换码 · ${sub.qq}\n${msg}`), REDEEM_GAMES[sub.game].name, lines)
+          // 同群（或同私聊）的多份订阅合并成一条，避免一人一条刷屏
+          const tk = `${sub.bot || ""}:${sub.group || sub.qq}`
+          if (!pending.has(tk)) pending.set(tk, { target, blocks: [] })
+          pending.get(tk).blocks.push({ qq: sub.qq, game: REDEEM_GAMES[sub.game].name, lines })
         }
       } catch (err) {
         Bot.logger.error(`[兑换码] 自动兑换失败（${sub.game}）：${err.message}`)
+      }
+    }
+
+    for (const { target, blocks } of pending.values()) {
+      try {
+        await reportAggregated(target, blocks)
+      } catch (err) {
+        // 推送失败不能影响任务本身：这一轮的结果已经兑换完了
+        Bot.logger.warn(`[兑换码] 自动兑换结果推送失败：${err.message}`)
       }
     }
   } finally {
