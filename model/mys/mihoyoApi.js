@@ -171,7 +171,9 @@ export default class miHoYoApi {
 			home: board?.signUrl(data, "home", this.apiMap.apiWeb) || {},
 			//bbs接口 hoyolab那边不是很需要 这边不进行优化处理
 			bbsisSign: { //bbs 签到 （状态查询 米游币查询）
-				url: `${mys.bbs_api}/apihub/sapi/getUserMissionsState`,
+				// 路径从 sapi 换到 api：旧路径现在固定返回 -100「登录失效」，
+				// 拿同一份 ck 查角色是正常的，属于接口迁移，不是凭据问题
+				url: `${mys.bbs_api}/apihub/api/getUserMissionsState`,
 				types: 'bbs'
 			},
 			bbsSign: { //bbs讨论区签到
