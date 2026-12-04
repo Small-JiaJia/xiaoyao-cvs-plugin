@@ -104,8 +104,9 @@ const STOP_CODES = [-1071, -1033, -1035, -100, -2016]
  * 指令解析
  *
  * 支持：
- *   #使用兑换码 [码...]     手动兑换；不带码则自动取近期码
- *   #兑换码使用 [码...]     同上，换个语序
+ *   #使用兑换码 [码...]       手动兑换；不带码则自动取近期码
+ *   #兑换码使用 [码...]       同上，换个语序
+ *   #一键使用兑换码 [码...]   批量试本地码文件里的全部码，带上新码则顺便存进去
  *   #自动兑换码[开启|关闭|状态]
  * 前缀后可以显式带游戏名（#星铁使用兑换码），游戏名优先于前缀
  */
@@ -113,7 +114,7 @@ export function parseRedeemCommand(msg) {
   const text = String(msg || "").trim()
   // 星布谷地还没定符号前缀，先只认游戏名（#星布谷地使用兑换码）。
   // 名字里「星布谷地」「星布」「谷地」都收，长的排前面，否则「星布」会先吃掉前缀
-  const m = text.match(/^\s*([#*%])\s*(?:(星布谷地|星布|谷地|原神|星铁|星穹铁道|绝区零))?\s*(使用兑换码|兑换码使用|自动兑换码)\s*([\s\S]*)$/)
+  const m = text.match(/^\s*([#*%])\s*(?:(星布谷地|星布|谷地|原神|星铁|星穹铁道|绝区零))?\s*(一键使用兑换码|使用兑换码|兑换码使用|自动兑换码)\s*([\s\S]*)$/)
   if (!m) return null
   const byName = { 原神: "gs", 星铁: "sr", 星穹铁道: "sr", 绝区零: "zzz", 星布谷地: "hyg", 星布: "hyg", 谷地: "hyg" }
   const game = byName[m[2]] || PREFIX_GAME[m[1]]
@@ -127,15 +128,33 @@ export function parseRedeemCommand(msg) {
     return { game, action: "usage" }
   }
 
+  // 一键：不带码就翻本地码文件，带了码顺手存进去，下次不用再贴
+  if (m[3] === "一键使用兑换码") {
+    if (!arg) return { game, action: "batch", codes: null }
+    const codes = splitCodes(arg, BATCH_MAX)
+    return codes ? { game, action: "batch", codes } : { game, action: "usage" }
+  }
+
   if (!arg) return { game, action: "redeem", codes: null }
 
-  // 用户可能一次贴多个码，逗号、空格、分号都当分隔符
-  const codes = [...new Set(arg.toUpperCase().split(/[\s,，;；]+/).filter(Boolean))]
-  // 码的格式是 2~64 位大写字母数字；不合法或数量过多就当作是在问用法
-  if (codes.length > 20 || codes.some(c => !/^[A-Z0-9]{2,64}$/.test(c))) {
-    return { game, action: "usage" }
-  }
-  return { game, action: "redeem", codes }
+  const codes = splitCodes(arg, 20)
+  return codes ? { game, action: "redeem", codes } : { game, action: "usage" }
+}
+
+/** 一次性贴的码上限。手动兑换卡 20 个，一键允许更多（人收集的码表通常几十条） */
+export const BATCH_MAX = 100
+
+/**
+ * 拆分用户贴的码
+ *
+ * 逗号、空格、分号、顿号都当分隔符；大小写不敏感，统一转大写去重。
+ * 有一个不合格式就整体判为「在问用法」，避免把半句话当成码去打接口。
+ */
+function splitCodes(arg, max) {
+  const codes = [...new Set(String(arg || "").toUpperCase().split(/[\s,，;；、]+/).filter(Boolean))]
+  if (!codes.length || codes.length > max) return null
+  if (codes.some(c => !/^[A-Z0-9]{2,64}$/.test(c))) return null
+  return codes
 }
 
 /** 带超时的 JSON 请求。接口偶发挂住，不能无限等 */

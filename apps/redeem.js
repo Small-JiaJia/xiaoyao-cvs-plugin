@@ -87,6 +87,61 @@ function subKey(qq, game) {
   return `${qq}:${game}`
 }
 
+/* ---------------- 本地码文件 ---------------- */
+
+/**
+ * 本地码文件：一行一个码，`#` 之后是注释
+ *
+ * 星布谷地这类没有官方码源的，码只能靠人从网上收集，而网上抄来的码大部分是
+ * 过期或已被领完的。存进文件后用一条指令全试一遍，比逐个手动贴省事；
+ * 试出来的结果也顺带告诉用户哪些是活的。
+ */
+function codesFile(game) {
+  return `${DATA_DIR}/codes-${game}.txt`
+}
+
+function readCodeFile(game) {
+  let txt = ""
+  try {
+    txt = fs.readFileSync(codesFile(game), "utf8").replace(/^\uFEFF/, "")
+  } catch {
+    return []
+  }
+  const out = []
+  for (const raw of txt.replace(/\r\n/g, "\n").split("\n")) {
+    // 行内 `#` 之后当注释，方便标注来源，例如「XBGD1204 # 公测开服码」
+    const line = raw.split("#")[0].trim()
+    if (!line) continue
+    for (const c of line.split(/[\s,，;；、]+/)) {
+      const code = c.trim().toUpperCase()
+      if (/^[A-Z0-9]{2,64}$/.test(code)) out.push(code)
+    }
+  }
+  return [...new Set(out)]
+}
+
+/** 把新码并进文件。保留原有内容和注释，只往后追加没见过的 */
+function appendCodes(game, codes) {
+  const have = readCodeFile(game)
+  const add = codes.filter(c => !have.includes(c))
+  if (!add.length) return have
+
+  ensureDir()
+  const file = codesFile(game)
+  let head = ""
+  if (fs.existsSync(file)) head = fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n").replace(/\n*$/, "\n")
+  const body = head + add.join("\n") + "\n"
+  const tmp = `${file}.tmp`
+  fs.writeFileSync(tmp, body, "utf8")
+  try {
+    fs.renameSync(tmp, file)
+  } catch {
+    fs.writeFileSync(file, body, "utf8")
+    try { fs.unlinkSync(tmp) } catch { }
+  }
+  return [...have, ...add]
+}
+
 /* ---------------- 配置读取 ---------------- */
 
 function readConfig() {
@@ -210,9 +265,11 @@ export async function redeemCodeCmd(e) {
       await reply(
         `${prefix}使用兑换码：兑换近期收录的兑换码\n` +
         `${prefix}使用兑换码 兑换码：使用指定码，多个用空格分隔，最多 20 个\n` +
+        `${prefix}一键使用兑换码：把攒在本地码文件里的码全部试一遍\n` +
+        `${prefix}一键使用兑换码 码1 码2：顺手把新码存进码文件再一起试\n` +
         `${prefix}自动兑换码开启 / 关闭 / 状态\n` +
         `前缀：# 原神、* 星铁、% 绝区零；星布谷地还没有符号前缀，写成 #星布谷地使用兑换码\n` +
-        `星布谷地目前没有可自动获取的码源，只能手动贴码`
+        `码文件在 data/redeem/codes-游戏代码.txt，一行一个码，# 后面可以写备注`
       )
       return true
     }
@@ -252,6 +309,48 @@ export async function redeemCodeCmd(e) {
       return true
     }
 
+    // 一键兑换：本地码文件里攒的码全试一遍
+    if (cmd.action === "batch") {
+      const inflightKey = `${e.user_id}:${cmd.game}`
+      if (inflight.has(inflightKey)) {
+        await reply("兑换进行中，请稍后再试")
+        return true
+      }
+      // 指令里顺带贴的码先存进文件，下次一键就不用再贴一遍
+      if (cmd.codes?.length) appendCodes(cmd.game, cmd.codes)
+      const codes = readCodeFile(cmd.game)
+      if (!codes.length) {
+        await reply(
+          `没有找到${game.name}的兑换码。\n` +
+          `把码一行一个写进 data/redeem/codes-${cmd.game}.txt，或者直接贴在指令后面：\n` +
+          `${prefix}一键使用兑换码 码1 码2`
+        )
+        return true
+      }
+
+      inflight.add(inflightKey)
+      try {
+        // 每个码之间都要等冷却，先说清楚要多久，免得被当成卡死
+        const gap = Math.max(6000, Number(cfgDelay()) || 6500)
+        const mins = Math.ceil(codes.length * gap / 60000)
+        const stats = { ok: 0, skip: 0, fail: 0 }
+        await reply(`开始兑换${game.name}兑换码，共 ${codes.length} 个${mins > 1 ? `，约 ${mins} 分钟` : ""}，请稍候~`)
+
+        const lines = await exchangeAll({ e, game: cmd.game, cookie, codes, batch: true, stats })
+        // 查角色就失败时 stats 全是 0，这时只说原因，不要报「成功 0 个」
+        const total = stats.ok + stats.skip + stats.fail
+        const head = total
+          ? `成功 ${stats.ok} 个` +
+            (stats.skip ? `，跳过 ${stats.skip} 个（之前已兑过）` : "") +
+            (stats.fail ? `，失败 ${stats.fail} 个` : "")
+          : ""
+        await report(reply, game.name, head ? [head, ...lines] : lines)
+      } finally {
+        inflight.delete(inflightKey)
+      }
+      return true
+    }
+
     // 手动兑换
     const key = `${e.user_id}:${cmd.game}`
     if (inflight.has(key)) {
@@ -265,8 +364,10 @@ export async function redeemCodeCmd(e) {
       // 否则用户会收到「可等前瞻直播后再试」这种根本不适用的提示
       if (!codes && !game.official && !game.source) {
         await reply(
-          `${game.name}暂时没有可自动获取的兑换码，直接把码贴在指令后面即可：\n` +
-          `${prefix}使用兑换码 你的码`
+          `${game.name}暂时没有可自动获取的兑换码，可以这样兑：\n` +
+          `${prefix}使用兑换码 你的码\n` +
+          `码收集得多的话，先一行一个存进 data/redeem/codes-${cmd.game}.txt，` +
+          `再发 ${prefix}一键使用兑换码`
         )
         return true
       }
@@ -312,7 +413,7 @@ export async function redeemCodeCmd(e) {
  * 这里用 redis 记录「下次可请求时间」，手动和自动共用同一个节流，
  * 避免两个入口同时打同一个账号。
  */
-async function exchangeAll({ e, game, cookie, codes, subscription = null }) {
+async function exchangeAll({ e, game, cookie, codes, subscription = null, batch = false, stats = null }) {
   const g = REDEEM_GAMES[game]
   const lines = []
 
@@ -333,6 +434,14 @@ async function exchangeAll({ e, game, cookie, codes, subscription = null }) {
       if (subscription && !readSubs()[subscription.key]) return lines
 
       const stateKey = `xiaoyao:redeem:${game}:${ltuid}:${code}`
+      // 一键模式：这个码已经在这个角色上兑成功过就跳过。
+      // 否则每收到一批新码就整体重跑，老码会全部回一句「已被使用」，既费请求也看不清结果
+      const okKey = `xiaoyao:redeem:ok:${game}:${ltuid}:${code}`
+      if (batch && await redis.get(okKey)) {
+        if (stats) stats.skip++
+        lines.push(`${role.nickname || ltuid}（${ltuid}）· ${code}：之前已兑换过，跳过`)
+        continue
+      }
       let tried = 0
       if (subscription) {
         // 自动任务跳过已经有结论的码，避免每次重复请求
@@ -357,6 +466,14 @@ async function exchangeAll({ e, game, cookie, codes, subscription = null }) {
         result = { retcode: null, msg: "兑换失败，请稍后再试", stop: false }
       }
       await redis.set(nextKey, String(Date.now() + gap), { EX: 60 })
+
+      // 一键模式记下成功的码，下次重跑直接跳过（兑换码本身 7 天内不会失效）
+      if (batch) {
+        if (result.retcode === 0) {
+          await redis.set(okKey, "1", { EX: SEEN_TTL })
+          if (stats) stats.ok++
+        } else if (stats) stats.fail++
+      }
 
       if (subscription) {
         await redis.set(stateKey, JSON.stringify({
@@ -552,7 +669,7 @@ export const rule = {
   redeemCodeCmd: {
     // 只认 # * % 三种前缀，避免和「#兑换码」这类查码指令抢。
     // 星布谷地还没有符号前缀，只能写游戏名（#星布谷地使用兑换码）
-    reg: "^\\s*[#*%]\\s*(?:(?:星布谷地|星布|谷地|原神|星铁|星穹铁道|绝区零))?\\s*(?:使用兑换码|兑换码使用|自动兑换码)",
+    reg: "^\\s*[#*%]\\s*(?:(?:星布谷地|星布|谷地|原神|星铁|星穹铁道|绝区零))?\\s*(?:一键使用兑换码|使用兑换码|兑换码使用|自动兑换码)",
     describe: "使用兑换码"
   }
 }
