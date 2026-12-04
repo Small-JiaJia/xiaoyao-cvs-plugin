@@ -11,7 +11,8 @@ import {
   redeemCode,
   isTerminal,
   isIdleError,
-  idleReason
+  idleReason,
+  idleKind
 } from "../model/mys/redeemCode.js"
 
 const _path = process.cwd()
@@ -453,7 +454,9 @@ export async function redeemAutoTask() {
           // 所以只在状态切换时记一次（NotStarted → NoCodeYet → 取到码）
           if (isIdleError(err)) {
             const why = idleReason(err)
-            const kind = why.split(/[：:]/)[0]
+            // 按状态名去重，不能拿 why 整句当键：里面「约 N 小时后」每小时都在变，
+            // 用整句等于每小时都判成一次状态切换，还是每小时刷一行
+            const kind = idleKind(err)
             if (idleState.get(sub.game) !== kind) {
               idleState.set(sub.game, kind)
               Bot.logger.mark(`[兑换码] 自动兑换（${sub.game}）：${why}`)

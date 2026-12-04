@@ -202,7 +202,12 @@ const PROBE_ENDED = 6 * 3600 * 1000
 
 function hintHit(game) {
   const h = liveHint.get(game)
-  if (!h || h.nextAt > Date.now()) return ""
+  // nextAt 是「下次该重新探测的时间」：还没到就沿用上次的结论回一句，
+  // 省掉抓帖子、查直播、拉码表这三次请求；到点了必须放行去重新探。
+  // 这里以前的判断是反的（未到点放行、过了点一直拦截），后果有两层：
+  // 静默期照常每轮发请求，静默期一过就再也不探，兑换码永远取不到，
+  // 同时每 10 分钟拿同一句旧提示记一行日志。
+  if (!h || h.nextAt <= Date.now()) return ""
   if (h.kind === "ended") return "LiveEnded:本期前瞻直播已结束，等待下一期预告"
   if (h.kind === "none") return "NoEvent:暂无前瞻活动，稍后自动重试"
   if (h.kind === "waiting") {
@@ -338,6 +343,17 @@ export function isIdleError(err) {
 /** 去掉前缀，抽出给人看的原因 */
 export function idleReason(err) {
   return String(err?.message || "").replace(IDLE_PREFIX, "")
+}
+
+/**
+ * 只取状态名（NotStarted / NoCodeYet / LiveEnded / NoEvent）
+ *
+ * 日志去重要按这个判，不能用 idleReason()——原因里带着「约 N 小时后」这种
+ * 每小时都在变的数字，拿整句话当键等于每小时都算一次「状态变了」。
+ */
+export function idleKind(err) {
+  const m = String(err?.message || "").match(IDLE_PREFIX)
+  return m ? m[1] : idleReason(err)
 }
 
 /** 自动兑换只认官方前瞻码：那是真正意义上「限时、刚放出」的码，值得立刻去兑 */
