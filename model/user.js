@@ -719,9 +719,10 @@ export default class user {
                     if (this.dead.length) {
                         msg += `**失效账号**（需重新 #扫码绑定）\n`
                         msg += this.dead
-                            // 同一 QQ 多份绑定时，名单里的键名是「QQ-一长串」，
-                            // 原样打印会变成一串看不懂的字符，只留前面的 QQ 号
-                            .map((x, i) => `${i + 1}. ${String(x.qq).split("-")[0]}${x.ltuid ? `（${x.ltuid}）` : ""}`)
+                            // 这里可能是 QQ 号，也可能是扫码用户的 OpenID（一串 42 位的字符）。
+                            // OpenID 截掉后半段就既不是 QQ 也不是完整标识，反而对不上是谁，
+                            // 所以原样显示——和日志、data/yaml 里的文件名保持同一个值
+                            .map((x, i) => `${i + 1}. ${x.qq}${x.ltuid ? `（${x.ltuid}）` : ""}`)
                             .join("\n") + "\n"
                     }
                     return msg
