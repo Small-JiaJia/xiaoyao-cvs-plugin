@@ -14,6 +14,7 @@ import {
   idleReason,
   idleKind
 } from "../model/mys/redeemCode.js"
+import { getOrm } from "../model/mys/orm.js"
 
 const _path = process.cwd()
 const PLUGIN = "xiaoyao-cvs-plugin"
@@ -190,37 +191,6 @@ function roleErrorText(retcode) {
   if (RISK_CODES.includes(retcode)) return `米游社要求安全验证（retcode:${retcode}），请稍后再试`
   if (LIMIT_CODES.includes(retcode)) return "米游社今日查询次数已达上限，请明天再试"
   return `查询角色失败（retcode:${retcode}）`
-}
-
-/**
- * 框架的 ORM 连接
- *
- * 框架并不把 sequelize 实例挂在全局（各插件都是自己 new 一份），
- * 所以以前 `globalThis.sequelize` 恒为 undefined，直查凭据永远返回空，
- * 表现就是自动兑换每轮都「凭据不可用，跳过」—— 订阅开着但一条都不兑。
- * 这里按框架自己的 config/db 连一份，连不上再退回常用的 sqlite 路径。
- */
-let ormPromise = null
-async function getOrm() {
-  if (!ormPromise) {
-    ormPromise = (async () => {
-      const { Sequelize } = await import("sequelize")
-      let cfg = { dialect: "sqlite", storage: "data/db/data.db" }
-      try {
-        const mod = await import("../../../lib/config/config.js")
-        if (mod?.default?.db) cfg = mod.default.db
-      } catch {
-        // 不是 Miao-Yunzai 布局就按 cwd 下的默认路径来
-      }
-      // 关掉 SQL 日志：这个连接只为读一行 ck，不需要污染后台
-      return new Sequelize({ ...cfg, logging: false })
-    })().catch(err => {
-      // 连接失败不要缓存，下一轮还能重试
-      ormPromise = null
-      throw err
-    })
-  }
-  return ormPromise
 }
 
 /**

@@ -13,6 +13,7 @@ import {
 } from "../components/index.js";
 import moment from 'moment'
 import { refreshCk, saveRefreshedCk, applyToUser, findStokenEntry } from './mys/ckRefresh.js'
+import { readLtuids, hasMysUser } from './mys/orm.js'
 
 const _path = process.cwd();
 const plugin = "xiaoyao-cvs-plugin"
@@ -50,6 +51,36 @@ function failKind(retcode) {
     if (RISK_CODES.includes(retcode)) return 'risk'
     if (LIMIT_CODES.includes(retcode)) return 'limit'
     return 'unknown'
+}
+
+/** 单轮签到最多清几个失效账号：宁可慢几轮，也不要一次把绑定删空 */
+const CLEAN_LIMIT = 3
+
+/**
+ * 把 yaml 解析结果展平成「米游社账号」列表，按 stuid 去重
+ *
+ * yaml 的 key 是游戏 uid，同一米游社账号下的原神/星铁/绝区零各占一条，
+ * 但它们共享同一个 stuid 和 stoken，米游币签到也是账号级的。
+ * 不去重就会对同一账号反复查状态：第一次签成功，后面几次拿到的都是
+ * 「任务已完成」，请求全白打、日志也翻倍。
+ *
+ * 抽成独立函数是为了能直接测：回归里用真实 yaml 断言去重后的账号数。
+ */
+export function flattenStokenAccounts(stoken) {
+    const accounts = []
+    const seen = new Set()
+    for (const file of stoken || []) {
+        for (const uid in file) {
+            if (uid[0] * 1 > 5) continue
+            const data = file[uid]
+            if (!data) continue
+            const key = String(data.stuid || uid)
+            if (seen.has(key)) continue
+            seen.add(key)
+            accounts.push({ user_id: data.userId, uid })
+        }
+    }
+    return accounts
 }
 
 /** 配置文件 */
@@ -176,7 +207,11 @@ export default class user {
                 res = await this.getData("userGameInfo", forum, false)
                 await utils.sleepAsync(3000) //等几毫秒免得请求太频繁了
                 if (res?.retcode === -100) {
-                    message = `用户：${this.e.user_id}：cookie失效`
+                    // 定时任务顺手清理：这个账号的 ck 已经过期，留着只会每天被遍历、
+                    // 每天报一次失效。手动指令不删，避免用户操作到一半绑定突然消失
+                    const cleaned = await this.cleanDeadCk()
+                    message = `用户：${this.e.user_id}：cookie失效` +
+                        (cleaned ? `（已清理，需重新发送【#扫码绑定】）` : "")
                     return {
                         message,
                         upData
@@ -293,6 +328,57 @@ export default class user {
         return {
             message,
             upData
+        }
+    }
+
+    /**
+     * 清理已经彻底失效的米游社账号绑定
+     *
+     * 只删「这一个 ltuid 的凭据」，同 qq 下的其他账号原样保留：
+     * 删除交给 NoteUser.delMysUser，Users.ltuids 由框架拿自己的内存列表重算。
+     * 这里不拼这个字段——手写会和 genshin 插件的内存状态打架，
+     * 它下次保存时会把刚删掉的 ltuid 又写回来。
+     *
+     * 判死要两个独立接口都给 -100：单接口失效可能只是这次请求的时机问题，
+     * 数据库里的账号又没有 yaml stoken 可以换新 ck，一旦误删只能重新扫码。
+     */
+    async cleanDeadCk() {
+        if (!this.e?.isTask) return false
+        if ((this.cleanedCk || 0) >= CLEAN_LIMIT) return false
+        const qq = this.e?.user_id
+        const ltuid = String(this.e?.ltuid || "")
+        if (!qq || !ltuid) return false
+
+        // 第二次确认：换一个接口再打一次，仍然判未登录才算真死
+        const probe = await this.getData("bbsisSign", { name: "原神" })
+        if (failKind(probe?.retcode) !== "cookie") return false
+
+        try {
+            const NoteUser = (await import(`file://${_path}/plugins/genshin/model/mys/NoteUser.js`)).default
+            const noteUser = await NoteUser.create(qq)
+            const before = Object.keys(noteUser?.mysUsers || {}).filter(k => noteUser.mysUsers[k])
+            if (!before.includes(ltuid)) return false
+
+            await noteUser.delMysUser(ltuid)
+
+            // 删完回读数据库：这条必须没了，同 qq 的其他账号必须一个不少
+            const gone = await hasMysUser(ltuid)
+            const left = await readLtuids(qq)
+            const othersKept = before.filter(k => k !== ltuid).every(k => left.includes(k))
+            if (gone !== false || !othersKept) {
+                Bot.logger.warn(`[清理失效ck] qq:${qq} ltuid:${ltuid} 结果与预期不一致，已停止本轮清理`)
+                this.cleanedCk = CLEAN_LIMIT
+                return false
+            }
+
+            // 让下次从数据库重读，挡住「还有流程攥着旧对象」
+            noteUser._delCache?.()
+            this.cleanedCk = (this.cleanedCk || 0) + 1
+            Bot.logger.mark(`[清理失效ck] qq:${qq} ltuid:${ltuid} 登录已过期，绑定已清理，需重新扫码绑定`)
+            return true
+        } catch (err) {
+            Bot.logger.warn(`[清理失效ck] qq:${qq} ltuid:${ltuid} 失败：${err.message}`)
+            return false
         }
     }
 
@@ -500,6 +586,7 @@ export default class user {
             }
             let _reply = e.reply
             let msg = e?.msg;
+            this.cleanedCk = 0
             //暂时先这样吧，等有空再优化~
             this.allSign = {
                 findModel: ["崩坏3", "崩坏2", '原神', '未定事件簿', '崩坏星穹铁道'],
@@ -568,6 +655,8 @@ export default class user {
                     qq: user_id,
                     isTask: true,
                     uid: userIdList[qq].uid,
+                    // 清理失效账号要用它定位「是哪一条绑定」，缺了就只能跳过清理
+                    ltuid,
                     cookie: userIdList[qq].cookie || userIdList[qq].ck,
                 };
                 if (msg) {
@@ -686,21 +775,23 @@ export default class user {
         Bot.logger.mark(`开始米社米币签到任务`);
         let stoken = await gsCfg.getBingStoken();
         let isPushSign = this.configSign.isPushSign
-        let userIdList = Object.keys(stoken)
+        // 按米游社账号（stuid）去重，一个账号只签一次
+        let accounts = flattenStokenAccounts(stoken)
+        let qqCount = new Set(accounts.map(x => String(x.user_id))).size
         if (bbsTask) {
-            e.reply(`米游币自动签到任务进行中，请勿重复触发指令`)
+            e?.reply?.(`米游币自动签到任务进行中，请勿重复触发指令`)
             return false
         }
         let tips = ['开始米游币签到任务']
-        // 现在只做社区签到（每板块约 3 秒），不再有浏览/点赞/分享的长时间循环
-        let time = userIdList.length * 30 + 5
+        // 每个账号一次签到请求 + 10 秒间隔，取整留点余量
+        let time = accounts.length * 12 + 5
         let finishTime = moment().add(time, 's').format('MM-DD HH:mm:ss')
-        tips.push(`\n签到用户：${userIdList.length}个`)
+        tips.push(`\n签到账号：${accounts.length}个（${qqCount}个QQ）`)
         tips.push(`\n预计需要：${this.countTime(time)}`)
         if (time > 120) {
             tips.push(`\n完成时间：${finishTime}`)
         }
-        Bot.logger.mark(`签到用户:${userIdList.length}个，预计需要${this.countTime(time)} ${finishTime} 完成`)
+        Bot.logger.mark(`签到账号:${accounts.length}个（${qqCount}个QQ），预计需要${this.countTime(time)} ${finishTime} 完成`)
         if (mul) {
             await this.e.reply(tips)
             if (this.e.msg.includes('force')) this.force = true
@@ -710,59 +801,55 @@ export default class user {
         }
         bbsTask = true;
         try {
-            let _reply = e.reply
+            let _reply = e?.reply
             let counts = 0;
-            //获取需要签到的用户
-            for (let dataUid of stoken) {
-                for (let uuId in dataUid) {
-                    try {
-                        if (uuId[0] * 1 > 5) {
-                            continue;
-                        }
-                        let data = dataUid[uuId]
-                        // user_id 不能 Number()：QQBot 适配器下它是 `102053821-xxxx` 形态的
-                        // openid，转数字会变 NaN，于是 yaml 按 `NaN.yaml` 查不到任何记录，
-                        // miHoYoApi 拼不出 stuid/stoken/mid，签到请求退回旧 ck → 固定 -100
-                        let user_id = data.userId;
-                        let e = {
-                            user_id,
-                            isTask: true,
-                            // 必须带上 uid：miHoYoApi 靠 uid 从 yaml 查 → 拼 this.cookies，
-                            // BBS 签到请求头用的就是它。原先只在下面拼 e.cookie，
-                            // 一旦 uid 缺失，请求就会以 Cookie: undefined 发出
-                            uid: uuId
-                        };
-                        counts++;
-                        // 状态查询走旧 ck（ltuid+ltoken 就够），签到请求会自动换成
-                        // stuid/stoken/mid 形态；这里若塞 stoken 形态，查询会先被判
-                        // 未登录、白白触发一次 ck 自愈（每天每账号多一次换 ck 和写盘）
-                        e.cookie = `ltuid=${data.stuid};ltoken=${data.ltoken};`;
-                        Bot.logger.mark(`[米游币签到][第${counts}个]正在为qq${user_id}：uid:${uuId}签到中...`);
-                        e.msg = "全部"
-                        e.reply = (msg) => {
-                            //关闭签到消息推送
-                            if (!isPushSign || mul) {
-                                return;
-                            }
-                            if (msg.includes("OK")) { //签到成功并且不是已签到的才推送
-                                utils.relpyPrivate(user_id, msg + "uid:" + uuId + "\n自动签到成功");
-                            }
-                        };
-                        this.e = e;
-                        //await 代表同步 你可以尝试去除await以进行优化速度
-                        let res = await this.getbbsSign(this.ForumData);
-                        e.reply(res.message)
-                        await utils.sleepAsync(10000);
-                    } catch (error) {
-                        logger.error(`米游币签到报错：` + error)
+            //获取需要签到的账号（已按 stuid 去重，一个米游社账号只签一次）
+            for (let acc of accounts) {
+                try {
+                    let user_id = acc.user_id
+                    let uuId = acc.uid
+                    let data = this.findStokenBy(stoken, uuId)
+                    if (!data) {
+                        // yaml 里已经没有这条了（并发扫码换号），跳过即可
+                        continue
                     }
-
+                    let e = {
+                        user_id,
+                        isTask: true,
+                        // 必须带上 uid：miHoYoApi 靠 uid 从 yaml 查 → 拼 this.cookies，
+                        // BBS 签到请求头用的就是它。原先只在下面拼 e.cookie，
+                        // 一旦 uid 缺失，请求就会以 Cookie: undefined 发出
+                        uid: uuId
+                    };
+                    counts++;
+                    // 状态查询走旧 ck（ltuid+ltoken 就够），签到请求会自动换成
+                    // stuid/stoken/mid 形态；这里若塞 stoken 形态，查询会先被判
+                    // 未登录、白白触发一次 ck 自愈（每天每账号多一次换 ck 和写盘）
+                    e.cookie = `ltuid=${data.stuid};ltoken=${data.ltoken};`;
+                    Bot.logger.mark(`[米游币签到][第${counts}个]正在为qq${user_id}：uid:${uuId}签到中...`);
+                    e.msg = "全部"
+                    e.reply = (msg) => {
+                        //关闭签到消息推送
+                        if (!isPushSign || mul) {
+                            return;
+                        }
+                        if (msg.includes("OK")) { //签到成功并且不是已签到的才推送
+                            utils.relpyPrivate(user_id, msg + "uid:" + uuId + "\n自动签到成功");
+                        }
+                    };
+                    this.e = e;
+                    //await 代表同步 你可以尝试去除await以进行优化速度
+                    let res = await this.getbbsSign(this.ForumData);
+                    e.reply(res.message)
+                    await utils.sleepAsync(10000);
+                } catch (error) {
+                    logger.error(`米游币签到报错：` + error)
                 }
             }
             let msg = `米社米币签到任务完成`
             Bot.logger.mark(msg);
             if (mul) {
-                _reply(msg)
+                _reply?.(msg)
             } else {
                 await utils.relpyPrivate(await gsCfg.getMasterQQ(), msg)
             }
@@ -770,6 +857,15 @@ export default class user {
             // 必须放在 finally：中途抛错时也要释放锁，否则后续签到会被一直拦住
             bbsTask = false;
         }
+    }
+
+    /** 在 yaml 解析结果里按游戏 uid 找回原始记录（去重遍历时要用 stuid/ltoken） */
+    findStokenBy(stoken, uid) {
+        const target = String(uid)
+        for (const file of stoken) {
+            if (file && file[target]) return file[target]
+        }
+        return null
     }
 
     async bbsGeetest() {
