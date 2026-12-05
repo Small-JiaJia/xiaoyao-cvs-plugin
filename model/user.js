@@ -485,6 +485,8 @@ export default class user {
             // 让下次从数据库重读，挡住「还有流程攥着旧对象」
             noteUser._delCache?.()
             this.cleanedCk = (this.cleanedCk || 0) + 1
+            // 记下来给汇总名单用：这条是「刚清掉」而不是「还没轮到」
+            this.allSign?.deadCleaned?.push(ltuid)
             Bot.logger.mark(`[清理失效ck] qq:${qq} ltuid:${ltuid} 登录已过期，绑定已清理，需重新扫码绑定`)
             return true
         } catch (err) {
@@ -718,6 +720,9 @@ export default class user {
             this.allSign = {
                 findModel: signModels,
                 dead: [],
+                // 本轮真正删掉绑定的 ltuid：名单要区分「刚清掉」和「还没轮到」，
+                // 否则刚清掉的号还挂着「需重新 #扫码绑定」，看着像没清理
+                deadCleaned: [],
                 sendReply() {
                     let msg = ""
                     for (let item of this.findModel) {
@@ -725,13 +730,22 @@ export default class user {
                             `**${item}**\n已签：${this[item].isSign}\n签到成功：${this[item].sign}\n未绑定信息：${this[item].bindGame}\n签到失败异常：${this[item].error}\n`
                     }
                     if (this.dead.length) {
+                        const cleanedSet = new Set(this.deadCleaned.map(String))
+                        const pending = this.dead.filter(x => !cleanedSet.has(String(x.ltuid))).length
                         msg += `**失效账号**（需重新 #扫码绑定）\n`
                         msg += this.dead
                             // 这里可能是 QQ 号，也可能是扫码用户的 OpenID（一串 42 位的字符）。
                             // OpenID 截掉后半段就既不是 QQ 也不是完整标识，反而对不上是谁，
                             // 所以原样显示——和日志、data/yaml 里的文件名保持同一个值
-                            .map((x, i) => `${i + 1}. ${x.qq}${x.ltuid ? `（${x.ltuid}）` : ""}`)
+                            .map((x, i) => {
+                                const done = cleanedSet.has(String(x.ltuid))
+                                return `${i + 1}. ${x.qq}${x.ltuid ? `（${x.ltuid}）` : ""} ${done ? "已清理" : "待清理"}`
+                            })
                             .join("\n") + "\n"
+                        // 每轮有清理上限，说清楚还剩几个，不然只看到「怎么还有这么多」
+                        msg += `本轮已清理 ${cleanedSet.size} 个，仍有 ${pending} 个待清理`
+                        if (pending > 0) msg += `（每轮最多清 ${CLEAN_LIMIT} 个，下一轮继续）`
+                        msg += "\n"
                     }
                     return msg
                 }
