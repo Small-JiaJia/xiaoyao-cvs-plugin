@@ -144,7 +144,7 @@ pnpm install -P
 | `onSign` | 米游签到 / 米游币签到 / 云原神签到的结果 |
 | `onError` | 定时任务崩了、签到被中断 |
 | `onRedeem` | 自动兑换码结果（只有真的兑换出结果才会推，没结果的那几轮不会刷屏） |
-| `onNote` | 体力提醒，默认开（人多时比较吵，可以单独关掉） |
+| `onNote` | 体力提醒，默认关（人多时比较吵，需要的话单独打开） |
 
 每个渠道的值都可以填完整 URL，自建反代或者测试本地服务时用得上。
 企业微信单条有 4096 字节上限，长名单会自动切成多条；某个渠道失败只记日志，
@@ -175,3 +175,4 @@ pnpm install -P
 | [xiaoyao-cvs-plugin](https://github.com/Ctrlcvs/xiaoyao-cvs-plugin) | 原项目作者 [@ctrlcvs](https://github.com/Ctrlcvs) |
 | [xiaoyao-cvs-plugin](https://gitee.com/qsyhh/xiaoyao-cvs-plugin) | 热心二改作者 [@qsyhh](https://gitee.com/qsyhh) |
 | [xhh-TL](https://github.com/cchanlan/xhh-TL) | 社区签到校验问题的排查思路、三游戏兑换码的取码源与指令前缀约定、登录失效自动刷新的设计思路参考自该项目，作者 [@cchanlan](https://github.com/cchanlan) |
+| [BILIbIlITOoLPRo](https://github.com/rAyWAngQVQ/BILIbIlITOoLPRo) | 外部推送的多渠道适配与失败隔离思路参考自该项目，作者 [@rAyWAngQVQ](https://github.com/rAyWAngQVQ) |

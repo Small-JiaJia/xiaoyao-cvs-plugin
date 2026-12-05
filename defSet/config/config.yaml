@@ -60,7 +60,7 @@ push:
   onSign: true      # 米游签到 / 米游币签到 / 云原神签到
   onError: true     # 定时任务崩了、签到被中断
   onRedeem: true    # 自动兑换码结果
-  onNote: true      # 体力提醒（人多时会比较吵，可以单独关掉）
+  onNote: false     # 体力提醒（人多时会比较吵，需要的话单独打开）
   # 渠道：留空即不启用，可以同时填多个，互不影响
   # 企业微信机器人：群机器人 webhook 里 ?key= 后面那串
   wecom: ""
