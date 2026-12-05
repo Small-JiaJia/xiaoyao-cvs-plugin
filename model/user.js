@@ -143,7 +143,15 @@ export default class user {
         Data.createDir("", this.yunPath, false)
         this.ForumData = Data.readJSON(`${_path}/plugins/xiaoyao-cvs-plugin/defSet/json`, "mys")
         this.configSign = gsCfg.getfileYaml(`${_path}/plugins/xiaoyao-cvs-plugin/config/`, "config");
-        this.configSign.signlist = this.configSign.signlist || "原神|崩坏3|崩坏2|未定事件簿|崩坏星穹铁道|绝区零|星布谷地".split("|")
+        // signlist 统一成数组再用：配置里写成「原神|崩坏3」这种竖线串时，
+        // 按字符串处理会按字拆开，签到汇总会一段都不剩
+        if (!Array.isArray(this.configSign.signlist)) {
+            this.configSign.signlist = String(this.configSign.signlist || "")
+                .split("|").map(s => s.trim()).filter(Boolean)
+        }
+        if (!this.configSign.signlist.length) {
+            this.configSign.signlist = "原神|崩坏3|崩坏2|未定事件簿|崩坏星穹铁道|绝区零|星布谷地".split("|")
+        }
         this.getToken = this.configSign.getToken || ''
         this.getyunToken(this.e)
     }
