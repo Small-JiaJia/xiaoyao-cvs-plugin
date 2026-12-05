@@ -33,6 +33,9 @@ const cloudDataUrl = `${_path}/plugins/xiaoyao-cvs-plugin/data/yunToken/`
 let bbsTask = false;
 let cloudTask = false;
 let mysTask = false;
+// 任务进行中的进度，供重复触发时回复「还剩几个、几点完成」。
+// 只在内存里，任务结束或异常都会清空，不落盘
+let mysTaskState = { left: 0, finishAt: "" };
 
 /**
  * 米游社错误码分档
@@ -55,6 +58,54 @@ function failKind(retcode) {
 
 /** 单轮签到最多清几个失效账号：宁可慢几轮，也不要一次把绑定删空 */
 const CLEAN_LIMIT = 3
+
+/**
+ * 签到状态缓存
+ *
+ * 签到结果一天只会从「未签」变成「已签」一次，但定时任务每轮都会重新查一遍状态。
+ * 账号一多，第二轮起的请求全是白打的，还平白多出被限流的风险。
+ * 这里把「今天第几天已签」存到当天结束，下一轮直接读缓存跳过状态查询。
+ *
+ * 只在确实拿到签到天数时才写，失败不写 —— 否则一次接口抖动的失败会被缓存成
+ * 「已签」，当天再也不会补签到。这是缓存必须守住的一条。
+ */
+const signDayKey = (forumName, uid) => `xiaoyao:sign:day:${forumName}:${uid}`
+const signAwardKey = (forumName) => `xiaoyao:sign:award:${forumName}`
+
+/** 距离今天 24 点还有多少秒，用作缓存有效期 */
+function secondsToDayEnd() {
+    return Number(moment().endOf('day').format("X")) - Number(moment().format("X"))
+}
+
+/**
+ * 取「第 day 天」的签到奖励文案
+ *
+ * 月度奖励表整月不变，缓存到月底即可。已签的账号因此可以完全不发请求：
+ * 天数来自当日缓存，奖励来自月度缓存，两个都能命中就是零请求。
+ * loader 只在缓存未命中时调用，负责去接口取 awards 列表。
+ */
+async function signAwardText(forumName, day, loader) {
+    const n = Number(day) || 0
+    if (!n) return ""
+    let list = null
+    const cached = await redis.get(signAwardKey(forumName))
+    if (cached) {
+        try {
+            list = JSON.parse(cached)
+        } catch {
+            // 缓存内容坏掉就当没命中，重新取一份，别让格式问题把签到整批打断
+            list = null
+        }
+    }
+    if (!list) {
+        list = await loader()
+        if (!Array.isArray(list) || !list.length) return ""
+        const ttl = Number(moment().endOf('month').format("X")) - Number(moment().format("X"))
+        await redis.setEx(signAwardKey(forumName), ttl, JSON.stringify(list))
+    }
+    const award = list[n - 1]
+    return award?.name && award?.cnt ? `${award.name}*${award.cnt}` : ""
+}
 
 /**
  * 把 yaml 解析结果展平成「米游社账号」列表，按 stuid 去重
@@ -245,6 +296,23 @@ export default class user {
                     let data = Object.assign({}, forum, item)
                     item.is_sign = true;
                     item.upName = forum.name
+                    // 当日已签的直接读缓存：天数来自签到时的记录，奖励来自月度奖励表，
+                    // 两个都命中就完全不用发请求。第二轮起的定时任务基本全走这条路
+                    const cachedDay = Number(await redis.get(signDayKey(forum.name, item.game_uid)) || 0)
+                    if (cachedDay) {
+                        if (this.allSign) {
+                            this.allSign[forum.name].isSign++;
+                        }
+                        item.total_sign_day = cachedDay
+                        item.awards = await signAwardText(forum.name, cachedDay, async () => {
+                            const h = await this.getData("home", data, false)
+                            return h?.data?.awards
+                        })
+                        message += `${item.nickname}-${item.game_uid}：今日已签到` +
+                            (item.awards ? `，第${cachedDay}天奖励：${item.awards}` : "") + "~\n"
+                        upData.push(item)
+                        continue
+                    }
                     res = await this.getData("isSign", data, false)
                     await utils.sleepAsync(500)
                     // 活动关闭、或配置里的活动 id 已过期，都会返回这个码。
@@ -255,11 +323,20 @@ export default class user {
                         continue
                     }
                     item.total_sign_day = res?.data?.total_sign_day
-                    if (res?.data?.is_sign) {
+                    // 接口说已签：文案留到取完奖励再拼，顺便把天数写进当日缓存，
+                    // 下一轮这个号就不会再发状态查询了
+                    let alreadySigned = !!res?.data?.is_sign
+                    if (alreadySigned) {
                         if (this.allSign) {
                             this.allSign[forum.name].isSign++;
                         }
-                        message += `${item.nickname}-${item.game_uid}：今日已签到~\n`;
+                        if (item.total_sign_day) {
+                            await redis.setEx(
+                                signDayKey(forum.name, item.game_uid),
+                                secondsToDayEnd(),
+                                String(item.total_sign_day)
+                            )
+                        }
                     } else {
                         let signMsg = '';
                         for (let i = 0; i < 2; i++) { //循环请求
@@ -296,6 +373,19 @@ export default class user {
                                     signMsg = `${item.nickname}-${item.game_uid}:验证码失败~\n`
                                 }
 
+                            } else if (String(res?.message || "").includes("Too Many Requests")) {
+                                // 限流不是签到成功：原来没区分，会把 429 也算成「签到成功」并 ++，
+                                // 汇总里看着全绿，实际一个都没签上。等一会儿再来一次
+                                if (i < 1) {
+                                    Bot.logger.mark(`[签到]${forum.name} 请求被限流，30 秒后重试`)
+                                    await utils.sleepAsync(30000)
+                                    continue
+                                }
+                                if (this.allSign) {
+                                    this.allSign[forum.name].error++;
+                                }
+                                item.is_sign = false;
+                                signMsg = `${item.nickname}-${item.game_uid}：请求过于频繁，签到未成功，请稍后重试\n`
                             } else {
                                 if (this.allSign) {
                                     this.allSign[forum.name].sign++;
@@ -308,11 +398,24 @@ export default class user {
                         }
                         message += signMsg
                     }
-                    //获取签到信息和奖励信息
-                    const SignInfo = await this.getData("home", data, false)
-                    if (SignInfo) {
-                        let awards = SignInfo.data.awards[item.total_sign_day - 1];
-                        item.awards = awards?.name + "*" + awards?.cnt
+                    // 奖励表整月不变，走月度缓存；已签的号这里通常零请求
+                    item.awards = await signAwardText(forum.name, item.total_sign_day, async () => {
+                        const h = await this.getData("home", data, false)
+                        return h?.data?.awards
+                    })
+                    // 刚签成功的也写当日缓存，下一轮直接跳过状态查询
+                    if (!alreadySigned && item.is_sign && item.total_sign_day) {
+                        await redis.setEx(
+                            signDayKey(forum.name, item.game_uid),
+                            secondsToDayEnd(),
+                            String(item.total_sign_day)
+                        )
+                    }
+                    if (alreadySigned) {
+                        message += `${item.nickname}-${item.game_uid}：今日已签到` +
+                            (item.awards ? `，第${item.total_sign_day}天奖励：${item.awards}` : "") + "~\n"
+                    } else if (item.is_sign && item.awards) {
+                        message += `　└ 第${item.total_sign_day}天奖励：${item.awards}\n`
                     }
                     upData.push(item)
                     await utils.randomSleepAsync()
@@ -473,7 +576,10 @@ export default class user {
             res = await this.bbsSeachSign()
             if (res?.data?.can_get_points == 0) {
                 return {
-                    message: `签到任务已完成，无需重复签到`
+                    message: `签到任务已完成，无需重复签到`,
+                    // 100 沿用「已签」这一档，跟签到成功的 0 区分开，
+                    // 定时任务的收尾统计要靠它分类
+                    retcode: 100
                 }
             }
             // 米游币任务已改为各版块共享进度：任意版块签一次即可拿满当日奖励，
@@ -481,14 +587,16 @@ export default class user {
             const forum = forumData?.[0]
             if (!forum) {
                 return {
-                    message: `未找到可签到的版块`
+                    message: `未找到可签到的版块`,
+                    retcode: -1
                 }
             }
             message += `\n**${forum.name}**\n`
             res = await this.getData("bbsSign", forum, false)
             if (res?.retcode == -100) {
                 return {
-                    message: '登录失效'
+                    message: '登录失效',
+                    retcode: -100
                 }
             }
             // -10001 是签名被服务端拒（DS 盐与版本不配套），跟 stoken 无关，
@@ -496,7 +604,8 @@ export default class user {
             if (res?.retcode == -10001) {
                 Bot.logger.error(`[米游币签到] ${this.e.user_id}:${this.e.uid} 社区签到签名被拒 retcode:-10001`);
                 return {
-                    message: `${message}社区签到: 米游社接口校验已变更，签到暂不可用（-10001），等插件更新\n`
+                    message: `${message}社区签到: 米游社接口校验已变更，签到暂不可用（-10001），等插件更新\n`,
+                    retcode: -10001
                 }
             }
             if (res?.retcode == 1034) {
@@ -562,7 +671,11 @@ export default class user {
             userIdList = NoteCookie;
         }
         if (mysTask) {
-            e.reply(`米社自动签到任务进行中，请勿重复触发指令`)
+            // e 在定时任务重入时是空串，直接 e.reply 会崩
+            e?.reply?.(`米社自动签到任务进行中，请勿重复触发指令` +
+                (mysTaskState.left > 0
+                    ? `\n当前剩余【${mysTaskState.left}】个账号\n预计【${mysTaskState.finishAt}】完成`
+                    : ""))
             return false
         }
         mysTask = true;
@@ -577,6 +690,8 @@ export default class user {
                 tips.push(`\n完成时间：${finishTime}`)
             }
             Bot.logger.mark(`签到用户:${userIdkeys.length}个，预计需要${this.countTime(time)} ${finishTime} 完成`)
+            // 重复触发时靠它报「还剩几个、几点完成」，不再只回一句「进行中」
+            mysTaskState = { left: userIdkeys.length, finishAt: finishTime }
             if (mul) {
                 await this.e.reply(tips)
                 if (this.e.msg.includes('force')) this.force = true
@@ -590,6 +705,7 @@ export default class user {
             //暂时先这样吧，等有空再优化~
             this.allSign = {
                 findModel: ["崩坏3", "崩坏2", '原神', '未定事件簿', '崩坏星穹铁道'],
+                dead: [],
                 "崩坏3": {
                     bindGame: 0,
                     sign: 0,
@@ -644,10 +760,18 @@ export default class user {
                         msg +=
                             `**${item}**\n已签：${this[item].isSign}\n签到成功：${this[item].sign}\n未绑定信息：${this[item].bindGame}\n签到失败异常：${this[item].error}\n`
                     }
+                    if (this.dead.length) {
+                        msg += `**失效账号**（需重新 #扫码绑定）\n`
+                        msg += this.dead
+                            .map((x, i) => `${i + 1}. ${x.qq}${x.ltuid ? `（${x.ltuid}）` : ""}`)
+                            .join("\n") + "\n"
+                    }
                     return msg
                 }
             }
             for (let qq of userIdkeys) {
+                // 每处理完一个就减一，重复触发时能看到真实剩余数
+                mysTaskState.left = Math.max(0, mysTaskState.left - 1)
                 let user_id = qq.replace(/\s+(?:n$)?/gi, '');
                 let ltuid=userIdList[qq]?.ltuid
                 let e = {
@@ -660,7 +784,9 @@ export default class user {
                     cookie: userIdList[qq].cookie || userIdList[qq].ck,
                 };
                 if (msg) {
-                    e.msg = msg.replace(/全部|签到|米社/g, "");
+                    // 范围前缀「全部账号」和任务名一起剥掉，剩下必须是空串→全部版块；
+                    // 不能留下「#」或「账号米游」这种残渣，getDataList 会当成板块名找不回来
+                    e.msg = msg.replace(/全部账号|全部|签到|米社|米游|账号|#/g, "") || "全部"
                 } else {
                     e.msg = "全部"
                 }
@@ -669,6 +795,12 @@ export default class user {
                 this.e = e;
                 let res = await this.multiSign(this.getDataList(e.msg));
                 Bot.logger.mark(`${res.message}`)
+                // 失效账号单独攒起来，收尾时汇总成一份名单：
+                // 原来这些信息散在几十条逐账号日志里，翻日志才知道哪个号要重扫
+                if (String(res?.message || "").includes("cookie失效")
+                    && !this.allSign.dead.some(x => x.ltuid === ltuid && x.qq === user_id)) {
+                    this.allSign.dead.push({ qq: user_id, ltuid })
+                }
                 e.reply = (msg) => {
                     if (!isAllSign || mul) {
                         return;
@@ -689,8 +821,10 @@ export default class user {
                 await utils.relpyPrivate(await gsCfg.getMasterQQ(), msg)
             }
         } finally {
-            // 必须放在 finally：中途抛错时也要释放锁，否则后续签到会被一直拦住
+            // 必须放在 finally：中途抛错时也要释放锁，否则后续签到会被一直拦住。
+            // 进度也跟着清空，否则下一轮会拿上一轮的残留数字回「还剩 N 个」
             mysTask = false;
+            mysTaskState = { left: 0, finishAt: "" };
         }
     }
 
