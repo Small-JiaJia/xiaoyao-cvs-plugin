@@ -14,6 +14,7 @@ import {
 import moment from 'moment'
 import { refreshCk, saveRefreshedCk, applyToUser, findStokenEntry } from './mys/ckRefresh.js'
 import { readLtuids, hasMysUser } from './mys/orm.js'
+import { pushMessage } from './push.js'
 
 const _path = process.cwd();
 const plugin = "xiaoyao-cvs-plugin"
@@ -800,6 +801,9 @@ export default class user {
             }
             msg = `米社签到任务完成\n` + this.allSign.sendReply()
             Bot.logger.mark(msg);
+            // 外部推送是旁路：pushMessage 内部全部 try/catch，不会抛，
+            // 也不用 await —— 不能让微信/钉钉的响应速度拖住签到锁的释放
+            void pushMessage("sign", "米游签到", msg)
             if (mul) {
                 _reply(msg)
             } else {
@@ -842,6 +846,9 @@ export default class user {
         cloudTask = true;
         try {
             let _reply = e.reply
+            // 云原神没有 retcode，只能按接口文案分类：
+            // 领到奖励 = 成功，今天已领过 = 已签，其余（token 失效/防沉迷）都算失败
+            let stat = { ok: 0, done: 0, fail: 0, failList: [] }
             for (let qq of userIdList) {
                 let user_id = qq;
                 let e = {
@@ -863,10 +870,21 @@ export default class user {
                 await this.getyunToken(e)
                 let res = await this.cloudSign();
                 this.e.reply(res.message)
+                const line = String(res?.message || "")
+                if (line.includes("领取奖励")) stat.ok++
+                else if (line.includes("已经领取")) stat.done++
+                else {
+                    stat.fail++
+                    if (stat.failList.length < 10) stat.failList.push(String(user_id))
+                }
                 await utils.sleepAsync(10000);
             }
             let msg = `云原神签到任务完成`
+            msg += `\n账号：${userIdList.length}个`
+            msg += `\n签到成功：${stat.ok}\n今日已签：${stat.done}\n失败：${stat.fail}`
+            if (stat.failList.length) msg += `\n失败账号：${stat.failList.join("、")}`
             Bot.logger.mark(msg);
+            void pushMessage("cloud", "云原神签到", msg)
             if (mul) {
                 _reply(msg)
             } else {
@@ -922,6 +940,13 @@ export default class user {
         try {
             let _reply = e?.reply
             let counts = 0;
+            // 收尾统计：原先只回一句「任务完成」，外推到微信/钉钉等于推个空壳。
+            // getbbsSign 已经返回 retcode：0=签到成功，100=今天已签过，其余都算失败
+            let stat = { ok: 0, done: 0, fail: 0, failList: [] }
+            const countFail = (id) => {
+                stat.fail++
+                if (stat.failList.length < 10) stat.failList.push(String(id))
+            }
             //获取需要签到的账号（已按 stuid 去重，一个米游社账号只签一次）
             for (let acc of accounts) {
                 try {
@@ -959,14 +984,23 @@ export default class user {
                     this.e = e;
                     //await 代表同步 你可以尝试去除await以进行优化速度
                     let res = await this.getbbsSign(this.ForumData);
+                    if (res?.retcode === 0) stat.ok++
+                    else if (res?.retcode === 100) stat.done++
+                    else countFail(uuId)
                     e.reply(res.message)
                     await utils.sleepAsync(10000);
                 } catch (error) {
+                    // 单个账号抛错也算失败，否则收尾统计会漏掉最该看的那类
+                    countFail(acc.uid)
                     logger.error(`米游币签到报错：` + error)
                 }
             }
             let msg = `米社米币签到任务完成`
+            msg += `\n账号：${counts}个（${qqCount}个QQ）`
+            msg += `\n签到成功：${stat.ok}\n今日已签：${stat.done}\n失败：${stat.fail}`
+            if (stat.failList.length) msg += `\n失败账号：${stat.failList.join("、")}`
             Bot.logger.mark(msg);
+            void pushMessage("bbs", "米游币签到", msg)
             if (mul) {
                 _reply?.(msg)
             } else {

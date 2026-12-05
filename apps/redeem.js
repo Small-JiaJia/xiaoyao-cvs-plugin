@@ -14,6 +14,7 @@ import {
   idleReason,
   idleKind
 } from "../model/mys/redeemCode.js"
+import { pushMessage } from "../model/push.js"
 import { getOrm } from "../model/mys/orm.js"
 
 const _path = process.cwd()
@@ -671,6 +672,18 @@ export async function redeemAutoTask() {
         // 推送失败不能影响任务本身：这一轮的结果已经兑换完了
         Bot.logger.warn(`[兑换码] 自动兑换结果推送失败：${err.message}`)
       }
+    }
+
+    // 群里那份只发给订阅者所在的群，主人手里不一定看得到；外推一份兜底。
+    // pending 只在「真的兑换出结果且有订阅」时才非空，没结果的那几轮不会刷屏
+    if (pending.size) {
+      const all = []
+      for (const { blocks } of pending.values()) {
+        for (const b of blocks) {
+          all.push(`${b.game} · ${b.qq}`, ...b.lines.map(l => `  ${l}`))
+        }
+      }
+      void pushMessage("redeem", "自动兑换码结果", all.join("\n"))
     }
   } finally {
     autoRunning = false

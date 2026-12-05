@@ -49,3 +49,31 @@ redeemTask: 0 */10 * * * ?
 redeemDelay: 6500
 # 验证码接口token，原先对接的第三方打码服务已停用，留空即可
 getToken: 
+
+# ---------- 外部推送（可选） ----------
+# 除了 QQ 之外再发一份到微信 / 钉钉 / 手机，机器人掉线、主人 QQ 没设置时也能收到结果
+# 总开关关闭时不会发出任何额外请求；这一段改完不用重启，下一轮任务就生效
+push:
+  # 总开关
+  enable: false
+  # 各场景开关（总开关打开后才起作用）
+  onSign: true      # 米游签到 / 米游币签到 / 云原神签到
+  onError: true     # 定时任务崩了、签到被中断
+  onRedeem: true    # 自动兑换码结果
+  onNote: true      # 体力提醒（人多时会比较吵，可以单独关掉）
+  # 渠道：留空即不启用，可以同时填多个，互不影响
+  # 企业微信机器人：群机器人 webhook 里 ?key= 后面那串
+  wecom: ""
+  # 钉钉机器人：完整 webhook 地址（含 access_token）
+  dingtalk: ""
+  # 钉钉「加签」密钥：安全设置里选了加签才需要，以 SEC 开头，没选就留空
+  dingtalkSecret: ""
+  # PushPlus：pushplus.plus 的 token
+  pushplus: ""
+  # Server酱：SendKey，SCT 开头
+  serverchan: ""
+  # Telegram：Bot token + chat_id（国内网络可能需要自行处理代理）
+  telegram: ""
+  telegramChat: ""
+  # Bark：key，或完整地址 https://api.day.app/xxx
+  bark: ""

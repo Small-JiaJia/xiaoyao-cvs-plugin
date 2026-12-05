@@ -7,6 +7,7 @@ import { Cfg, Data } from "../components/index.js"
 import utils from "../model/mys/utils.js"
 import note from "../model/note.js"
 import User from "../model/user.js"
+import { pushMessage } from "../model/push.js"
 const _path = process.cwd()
 
 let tempDataUrl = `${_path}/plugins/xiaoyao-cvs-plugin/data/NoteTemp`
@@ -157,6 +158,8 @@ export async function noteTask(e) {
 export async function DailyNoteTask() {
   // 推送cd，12小时一次
   let sendCD = 12 * 3600
+  // 本轮实际提醒过的人，收尾汇总一条外推，避免一人一条刷屏
+  let sent = []
   let notes = new note()
   for (let item in notes.noteCfg) {
     let group = notes.noteCfg[item]
@@ -198,8 +201,12 @@ export async function DailyNoteTask() {
           EX: sendCD
         })
         Bot.pickGroup(item).sendMsg(sendMsg)
+        sent.push(String(i))
       }
     }
+  }
+  if (sent.length) {
+    void pushMessage("note", "体力提醒", `已提醒 ${sent.length} 个体力快满的账号：\n${sent.join("、")}`)
   }
 }
 

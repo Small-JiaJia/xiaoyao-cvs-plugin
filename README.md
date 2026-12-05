@@ -118,6 +118,37 @@ pnpm install -P
     兑换成功的码会记住 7 天，重跑时自动跳过
 11. 默认配置文件位于 `./plugins/xiaoyao-cvs-plugin/defSet/config/config.yaml`
 
+## 外部推送（可选）
+
+签到结果默认只发 QQ：手动触发回群，定时任务私聊主人 QQ。机器人掉线、主人 QQ 没设置、
+或者号被风控，当天的结果就收不到了。需要的话可以把结果再推一份到手机：
+
+配置在 `config/config.yaml` 的 `push` 段，**默认关闭**，`enable: false` 时一个请求都不会发。
+这一段改完不用重启，下一轮任务就生效。
+
+| 渠道 | 填什么 | 去哪拿 |
+| --- | --- | --- |
+| 企业微信机器人 | `?key=` 后面那串 | 群设置 → 群机器人 → 添加 → 复制 Webhook |
+| 钉钉机器人 | 完整 webhook 地址 | 群设置 → 智能群助手 → 添加机器人；开了「加签」就再填 `dingtalkSecret` |
+| PushPlus | token | pushplus.plus 登录后复制 |
+| Server酱 | SendKey（`SCT` 开头） | sct.ftqq.com 登录后复制 |
+| Telegram | Bot token + `telegramChat` 的 chat_id | @BotFather 建 bot；chat_id 可用 @userinfobot 查 |
+| Bark | key，或完整 `https://api.day.app/xxx` | Bark App 首页那串 |
+
+几个开关各管一段：
+
+| 开关 | 管什么 |
+| --- | --- |
+| `onSign` | 米游签到 / 米游币签到 / 云原神签到的结果 |
+| `onError` | 定时任务崩了、签到被中断 |
+| `onRedeem` | 自动兑换码结果（只有真的兑换出结果才会推，没结果的那几轮不会刷屏） |
+| `onNote` | 体力提醒，默认关（人多时比较吵） |
+
+每个渠道的值都可以填完整 URL，自建反代或者测试本地服务时用得上。
+企业微信单条有 4096 字节上限，长名单会自动切成多条；某个渠道失败只记日志，
+不影响签到，也不影响其它渠道。
+
+
 ## 兼容性说明
 
 - 按 Miao-Yunzai v3 的数据库结构读写绑定关系（`Users.ltuids` + `MysUsers.ck`），

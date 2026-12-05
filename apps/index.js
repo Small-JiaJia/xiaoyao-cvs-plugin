@@ -8,6 +8,7 @@ import { rule as userRule, delSign, updCookie, userInfo, gclog, mytoken, gcPaylo
 import { rule as signRule, sign, bbsSign, cloudSign, seach, cookiesDocHelp, signTask } from "./sign.js"
 import { rule as topupLoginRule, qrCodeLogin, UserPassMsg } from "./mhyTopUpLogin.js"
 import { rule as redeemRule, redeemCodeCmd, redeemAutoTask } from "./redeem.js"
+import { pushMessage } from "../model/push.js"
 
 export {
   updateTemp,
@@ -103,13 +104,25 @@ function safeTask(name, fn) {
         ret.catch(err => {
           Bot.logger.error(`[定时任务][${name}] 执行失败：${err?.message || err}`)
           Bot.logger.debug(`[定时任务][${name}] ${err?.stack || ""}`)
+          reportTaskError(name, err)
         })
       }
     } catch (err) {
       // fn 本身同步抛错的情况
       Bot.logger.error(`[定时任务][${name}] 执行失败：${err?.message || err}`)
+      reportTaskError(name, err)
     }
   }
+}
+
+/** 定时任务崩了也推一条：这恰恰是最该通知的时候，不能只在日志里躺着 */
+function reportTaskError(name, err) {
+  const stack = String(err?.stack || "").split("\n").slice(0, 4).join("\n")
+  void pushMessage(
+    "error",
+    `定时任务失败：${name}`,
+    `任务：${name}\n时间：${new Date().toLocaleString("zh-CN")}\n错误：${err?.message || err}\n${stack}`
+  )
 }
 
 /** 定时任务 */
