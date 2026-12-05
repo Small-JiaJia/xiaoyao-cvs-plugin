@@ -702,58 +702,14 @@ export default class user {
             let _reply = e.reply
             let msg = e?.msg;
             this.cleanedCk = 0
-            //暂时先这样吧，等有空再优化~
+            // 推送里的版块名单以前是手写的 5 个，绝区零和星布谷地虽然建了计数桶，
+            // 却永远进不了这份名单，签到结果看着像没签这两家。
+            // 现在直接按本次实际要签的 signlist 生成，以后加新游戏不用再改这里
+            let signModels = lodash.uniq(this.configSign.signlist)
+                .filter(name => lodash.some(this.ForumData, v => v.name === name && v.game !== false))
             this.allSign = {
-                findModel: ["崩坏3", "崩坏2", '原神', '未定事件簿', '崩坏星穹铁道'],
+                findModel: signModels,
                 dead: [],
-                "崩坏3": {
-                    bindGame: 0,
-                    sign: 0,
-                    isSign: 0,
-                    error: 0,
-                },
-                "崩坏2": {
-                    bindGame: 0,
-                    sign: 0,
-                    isSign: 0,
-                    error: 0,
-                },
-                "原神": {
-                    bindGame: 0,
-                    sign: 0,
-                    isSign: 0,
-                    error: 0,
-                },
-                "未定事件簿": {
-                    bindGame: 0,
-                    sign: 0,
-                    isSign: 0,
-                    error: 0,
-                },
-                "崩坏星穹铁道": {
-                    bindGame: 0,
-                    sign: 0,
-                    isSign: 0,
-                    error: 0,
-                },
-                // 绝区零：mys.json 里有这个版块，签到指令也支持，
-                // 缺少计数桶时 allSign[forum.name] 是 undefined，会在 multiSign 里直接抛错。
-                // 这里只补桶、不放进 findModel，推送内容维持原样
-                "绝区零": {
-                    bindGame: 0,
-                    sign: 0,
-                    isSign: 0,
-                    error: 0,
-                },
-                // 星布谷地同理：mys.json 加了版块，桶没跟上，
-                // 06:15 那次整个签到任务就是在这里抛
-                // 「Cannot read properties of undefined (reading 'error')」→ 全部账号都没签
-                "星布谷地": {
-                    bindGame: 0,
-                    sign: 0,
-                    isSign: 0,
-                    error: 0,
-                },
                 sendReply() {
                     let msg = ""
                     for (let item of this.findModel) {
@@ -763,11 +719,17 @@ export default class user {
                     if (this.dead.length) {
                         msg += `**失效账号**（需重新 #扫码绑定）\n`
                         msg += this.dead
-                            .map((x, i) => `${i + 1}. ${x.qq}${x.ltuid ? `（${x.ltuid}）` : ""}`)
+                            // 同一 QQ 多份绑定时，名单里的键名是「QQ-一长串」，
+                            // 原样打印会变成一串看不懂的字符，只留前面的 QQ 号
+                            .map((x, i) => `${i + 1}. ${String(x.qq).split("-")[0]}${x.ltuid ? `（${x.ltuid}）` : ""}`)
                             .join("\n") + "\n"
                     }
                     return msg
                 }
+            }
+            // 桶按同一份名单建，推送的版块和实际统计的版块不会各说各话
+            for (let name of signModels) {
+                this.allSign[name] = { bindGame: 0, sign: 0, isSign: 0, error: 0 }
             }
             for (let qq of userIdkeys) {
                 // 每处理完一个就减一，重复触发时能看到真实剩余数
