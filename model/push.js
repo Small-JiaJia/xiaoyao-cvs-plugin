@@ -11,17 +11,20 @@ import YAML from "yaml"
  * 设计原则：
  * 1. 旁路，不是主路。推送失败只记日志，不影响签到本身，也不影响 QQ 推送。
  * 2. 默认关闭。config.yaml 里 push.enable 为 false 时一行网络请求都不会发。
- * 3. 每个渠道独立 try/catch。企业微信挂了不影响钉钉。
- * 4. 每个渠道的值都允许直接填完整 URL：自建反向代理、测试本地服务都用得上。
+ * 3. 每个渠道有独立开关，默认全关。填了 key 不等于启用，必须把对应开关打开。
+ * 4. 每个渠道独立 try/catch。企业微信挂了不影响钉钉。
+ * 5. 每个渠道的值都允许直接填完整 URL：自建反向代理、测试本地服务都用得上。
  *
- * 渠道值怎么填（都写在 config.yaml 的 push 段）：
- *   wecom       企业微信机器人 webhook 的 key，或完整 URL
- *   dingtalk    钉钉机器人 webhook 完整 URL（必须带 access_token）
- *   dingtalkSecret 钉钉「加签」密钥（安全设置里以 SEC 开头），没开加签就留空
- *   pushplus    pushplus.plus 的 token
- *   serverchan  Server酱的 SendKey（SCT 开头），也吃旧的 SCKEY 域名 URL
- *   telegram    Bot token；telegramChat 填 chat_id
- *   bark        Bark 的 key，或完整 https://api.day.app/xxx
+ * 渠道值怎么填（都写在 config.yaml 的 push 段，开关与值成对出现）：
+ *   enableWecom / wecom                 企业微信机器人 webhook 的 key，或完整 URL
+ *   enableDingtalk / dingtalk           钉钉机器人 webhook 完整 URL（必须带 access_token）
+ *   dingtalkSecret                      钉钉「加签」密钥（安全设置里以 SEC 开头），没开加签就留空
+ *   enablePushplus / pushplus           pushplus.plus 的 token
+ *   enableServerchan / serverchan       Server酱的 SendKey（SCT 开头），也吃旧的 SCKEY 域名 URL
+ *   enableTelegram / telegram           Bot token；telegramChat 填 chat_id
+ *   enableBark / bark                   Bark 的 key，或完整 https://api.day.app/xxx
+ *   enableCoolpush / coolpush           CoolPush（酷推）的 Skey，或完整地址
+ *   enableTeams / teams                 Microsoft Teams 频道 webhook 完整地址
  */
 
 const DEFAULT_CFG = {
@@ -30,6 +33,15 @@ const DEFAULT_CFG = {
   onError: true,
   onRedeem: true,
   onNote: false,
+  // 每个渠道独立开关，默认全关
+  enableWecom: false,
+  enableDingtalk: false,
+  enablePushplus: false,
+  enableServerchan: false,
+  enableTelegram: false,
+  enableBark: false,
+  enableCoolpush: false,
+  enableTeams: false,
   wecom: "",
   dingtalk: "",
   dingtalkSecret: "",
@@ -37,7 +49,9 @@ const DEFAULT_CFG = {
   serverchan: "",
   telegram: "",
   telegramChat: "",
-  bark: ""
+  bark: "",
+  coolpush: "",
+  teams: ""
 }
 
 /** 场景 → 开关字段。三个签到共用一个开关，用户理解成本低 */
@@ -50,8 +64,15 @@ const SCENE_FLAG = {
   note: "onNote"
 }
 
-const TEXT_FIELDS = ["wecom", "dingtalk", "dingtalkSecret", "pushplus", "serverchan", "telegram", "telegramChat", "bark"]
-const BOOL_FIELDS = ["enable", "onSign", "onError", "onRedeem", "onNote"]
+const TEXT_FIELDS = [
+  "wecom", "dingtalk", "dingtalkSecret", "pushplus", "serverchan",
+  "telegram", "telegramChat", "bark", "coolpush", "teams"
+]
+const BOOL_FIELDS = [
+  "enable", "onSign", "onError", "onRedeem", "onNote",
+  "enableWecom", "enableDingtalk", "enablePushplus", "enableServerchan",
+  "enableTelegram", "enableBark", "enableCoolpush", "enableTeams"
+]
 
 /** 单个渠道的请求超时：推送是旁路，不能拖住签到锁 */
 const TIMEOUT = 8000
@@ -81,7 +102,7 @@ export function readPushConfig() {
     const yaml = YAML.parse(fs.readFileSync(`${base}config.yaml`, "utf8"))
     return normalizePushConfig(yaml?.push)
   } catch (err) {
-    globalThis.Bot?.logger?.warn(`[推送] 读取配置失败：${err?.message || err}`)
+    globalThis.Bot?.logger?.warn?.(`[推送] 读取配置失败：${err?.message || err}`)
     return normalizePushConfig()
   }
 }
@@ -133,7 +154,7 @@ export function maskSecret(text, cfg = {}) {
   for (const v of Object.values(cfg)) {
     if (typeof v === "string" && v.length >= 6) out = out.split(v).join("***")
   }
-  out = out.replace(/([?&](?:key|token|access_token|sign|secret)=)[^&\s"']+/gi, "$1***")
+  out = out.replace(/([?&](?:key|token|access_token|sign|secret|skey)=)[^&\s"']+/gi, "$1***")
   out = out.replace(/bot\d{6,}:[A-Za-z0-9_-]{20,}/g, "bot***")
   return out
 }
@@ -158,7 +179,24 @@ async function postJson(url, body) {
   }
 }
 
-/* ---------------- 六个渠道 ---------------- */
+/** CoolPush 收的是表单，不是 JSON */
+async function postForm(url, params) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams(params).toString(),
+    signal: AbortSignal.timeout(TIMEOUT)
+  })
+  const raw = await res.text()
+  if (!res.ok) throw new Error(`HTTP ${res.status} ${raw.slice(0, 120)}`)
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return raw
+  }
+}
+
+/* ---------------- 八个渠道 ---------------- */
 
 async function sendWecom(target, title, content) {
   const url = isUrl(target)
@@ -222,16 +260,49 @@ async function sendBark(target, title, content) {
   if (Number(ret?.code) !== 200) throw new Error(`code ${ret?.code} ${ret?.message || ""}`)
 }
 
-/** 已配置的渠道列表；一个都没填就返回空，调用方据此跳过 */
+async function sendCoolpush(target, title, content) {
+  const url = isUrl(target) ? target : `https://cp.xuthus.cc/send/${encodeURIComponent(target)}`
+  for (const part of chunkByBytes(content, 3000)) {
+    const ret = await postForm(url, { c: `${title}\n${part}`, t: "text" })
+    if (Number(ret?.code) !== 200) throw new Error(`code ${ret?.code} ${ret?.msg || ""}`)
+  }
+}
+
+async function sendTeams(target, title, content) {
+  // Teams 只认完整 webhook 地址，没有「只填 key」这种形态
+  if (!isUrl(target)) throw new Error("teams 需要完整 webhook 地址")
+  for (const part of chunkText(content, 20000)) {
+    // MessageCard 是 Teams 仍在兼容的格式；成功时回一个文本 "1"，不是 JSON
+    await postJson(target, {
+      "@type": "MessageCard",
+      "@context": "https://schema.org/extensions",
+      themeColor: "0076D7",
+      summary: title,
+      sections: [{ activityTitle: title, text: part }]
+    })
+  }
+}
+
+/** 已启用的渠道列表：开关打开且填了值才算；一个都没有就返回空 */
 export function channelList(cfg) {
   const conf = normalizePushConfig(cfg)
   const list = []
-  if (conf.wecom) list.push({ name: "企业微信", run: (t, c) => sendWecom(conf.wecom, t, c) })
-  if (conf.dingtalk) list.push({ name: "钉钉", run: (t, c) => sendDingtalk(conf.dingtalk, t, c, conf.dingtalkSecret) })
-  if (conf.pushplus) list.push({ name: "PushPlus", run: (t, c) => sendPushplus(conf.pushplus, t, c) })
-  if (conf.serverchan) list.push({ name: "Server酱", run: (t, c) => sendServerchan(conf.serverchan, t, c) })
-  if (conf.telegram) list.push({ name: "Telegram", run: (t, c) => sendTelegram(conf.telegram, t, c, conf.telegramChat) })
-  if (conf.bark) list.push({ name: "Bark", run: (t, c) => sendBark(conf.bark, t, c) })
+  if (conf.enableWecom && conf.wecom)
+    list.push({ name: "企业微信", run: (t, c) => sendWecom(conf.wecom, t, c) })
+  if (conf.enableDingtalk && conf.dingtalk)
+    list.push({ name: "钉钉", run: (t, c) => sendDingtalk(conf.dingtalk, t, c, conf.dingtalkSecret) })
+  if (conf.enablePushplus && conf.pushplus)
+    list.push({ name: "PushPlus", run: (t, c) => sendPushplus(conf.pushplus, t, c) })
+  if (conf.enableServerchan && conf.serverchan)
+    list.push({ name: "Server酱", run: (t, c) => sendServerchan(conf.serverchan, t, c) })
+  if (conf.enableTelegram && conf.telegram)
+    list.push({ name: "Telegram", run: (t, c) => sendTelegram(conf.telegram, t, c, conf.telegramChat) })
+  if (conf.enableBark && conf.bark)
+    list.push({ name: "Bark", run: (t, c) => sendBark(conf.bark, t, c) })
+  if (conf.enableCoolpush && conf.coolpush)
+    list.push({ name: "CoolPush", run: (t, c) => sendCoolpush(conf.coolpush, t, c) })
+  if (conf.enableTeams && conf.teams)
+    list.push({ name: "Microsoft Teams", run: (t, c) => sendTeams(conf.teams, t, c) })
   return list
 }
 
@@ -264,7 +335,7 @@ export async function pushMessage(scene, title, content) {
     if (!cfg.enable) return { sent: [], failed: [], skipped: "未开启" }
     const flag = SCENE_FLAG[scene]
     if (flag && !cfg[flag]) return { sent: [], failed: [], skipped: "该场景未开启" }
-    if (!channelList(cfg).length) return { sent: [], failed: [], skipped: "未配置渠道" }
+    if (!channelList(cfg).length) return { sent: [], failed: [], skipped: "未启用渠道" }
 
     const res = await dispatch(cfg, title, content)
     const log = globalThis.Bot?.logger

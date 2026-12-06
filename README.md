@@ -54,7 +54,7 @@ yunzai-bot 扩展插件，提供米游社签到、米游币、体力查询等功
 - 游戏签到（`#米游签到` 一键全签本账号，也可单游戏签：原神、崩坏3、崩坏2、未定事件簿、崩坏星穹铁道、绝区零、星布谷地）
 - 云原神签到
 - 米游币、云原神签到收尾给出成功 / 今日已签 / 失败统计
-- 签到结果可外推到微信、钉钉、手机（企业微信 / 钉钉 / PushPlus / Server酱 / Telegram / Bark，默认关闭）
+- 签到结果可外推到微信、钉钉、手机（企业微信 / 钉钉 / PushPlus / Server酱 / Telegram / Bark / CoolPush / Microsoft Teams，八个渠道各自开关，默认全关）
 - 签到指令加 `全部账号` 前缀即对本机全部账号批量执行
 - 抽卡记录更新
 - 兑换码（原神 / 星铁 / 绝区零手动 + 官方前瞻直播自动兑换；星布谷地手动兑换）
@@ -125,19 +125,22 @@ pnpm install -P
 签到结果默认只发 QQ：手动触发回群，定时任务私聊主人 QQ。机器人掉线、主人 QQ 没设置、
 或者号被风控，当天的结果就收不到了。需要的话可以把结果再推一份到手机：
 
-配置在 `config/config.yaml` 的 `push` 段，**默认关闭**，`enable: false` 时一个请求都不会发。
-这一段不在锅巴面板里，需要手改；改完不用重启，下一轮任务就生效。
+配置在 `config/config.yaml` 的 `push` 段，或者锅巴面板（这两个入口都只对主人开放）。
+**默认关闭**：`enable: false` 时不发任何请求；每个渠道还要单独打开自己的开关，
+只填内容、不打开开关不会推送。改完不用重启，下一轮任务就生效。
 
-| 渠道 | 填什么 | 去哪拿 |
-| --- | --- | --- |
-| 企业微信机器人 | `?key=` 后面那串 | 群聊右上角 → 群机器人 → 添加机器人 → 复制 Webhook |
-| 钉钉机器人 | 完整 webhook 地址 | 群设置 → 智能群助手 → 添加机器人；开了「加签」就再填 `dingtalkSecret` |
-| PushPlus | token | pushplus.plus 登录后复制 |
-| Server酱 | SendKey（`SCT` 开头） | sct.ftqq.com 登录后复制 |
-| Telegram | Bot token + `telegramChat` 的 chat_id | @BotFather 建 bot；chat_id 可用 @userinfobot 查 |
-| Bark | key，或完整 `https://api.day.app/xxx` | Bark App 首页那串 |
+| 渠道 | 开关字段 | 填什么 | 去哪拿 |
+| --- | --- | --- | --- |
+| 企业微信机器人 | `enableWecom` | `?key=` 后面那串 | 群聊右上角 → 群机器人 → 添加机器人 → 复制 Webhook |
+| 钉钉机器人 | `enableDingtalk` | 完整 webhook 地址 | 群设置 → 智能群助手 → 添加机器人；开了「加签」再填 `dingtalkSecret` |
+| PushPlus | `enablePushplus` | token | pushplus.plus 登录后复制 |
+| Server酱 | `enableServerchan` | SendKey（`SCT` 开头） | sct.ftqq.com 登录后复制 |
+| Telegram | `enableTelegram` | Bot token + `telegramChat` 的 chat_id | @BotFather 建 bot；chat_id 用 @userinfobot 查 |
+| Bark | `enableBark` | key，或完整 `https://api.day.app/xxx` | Bark App 首页那串 |
+| CoolPush | `enableCoolpush` | Skey | 酷推 cp.xuthus.cc 后台 |
+| Microsoft Teams | `enableTeams` | 完整 Incoming Webhook 地址 | 频道 → 连接器 → Incoming Webhook |
 
-几个开关各管一段：
+四个场景开关各管一段：
 
 | 开关 | 管什么 |
 | --- | --- |

@@ -53,6 +53,7 @@ getToken:
 # ---------- 外部推送（可选） ----------
 # 除了 QQ 之外再发一份到微信 / 钉钉 / 手机，机器人掉线、主人 QQ 没设置时也能收到结果
 # 总开关关闭时不会发出任何额外请求；这一段改完不用重启，下一轮任务就生效
+# 也可以在锅巴面板里改（主人专属），面板字段与这里一一对应
 push:
   # 总开关
   enable: false
@@ -61,19 +62,30 @@ push:
   onError: true     # 定时任务崩了、签到被中断
   onRedeem: true    # 自动兑换码结果
   onNote: false     # 体力提醒（人多时会比较吵，需要的话单独打开）
-  # 渠道：留空即不启用，可以同时填多个，互不影响
+  # 渠道：每个渠道都要先打开自己的开关，再填内容；只填内容不打开开关不会推送
   # 企业微信机器人：群机器人 webhook 里 ?key= 后面那串
+  enableWecom: false
   wecom: ""
-  # 钉钉机器人：完整 webhook 地址（含 access_token）
+  # 钉钉机器人：完整 webhook 地址（含 access_token）；加签密钥以 SEC 开头，没开加签就留空
+  enableDingtalk: false
   dingtalk: ""
-  # 钉钉「加签」密钥：安全设置里选了加签才需要，以 SEC 开头，没选就留空
   dingtalkSecret: ""
   # PushPlus：pushplus.plus 的 token
+  enablePushplus: false
   pushplus: ""
   # Server酱：SendKey，SCT 开头
+  enableServerchan: false
   serverchan: ""
   # Telegram：Bot token + chat_id（国内网络可能需要自行处理代理）
+  enableTelegram: false
   telegram: ""
   telegramChat: ""
   # Bark：key，或完整地址 https://api.day.app/xxx
+  enableBark: false
   bark: ""
+  # CoolPush（酷推）：Skey
+  enableCoolpush: false
+  coolpush: ""
+  # Microsoft Teams：频道 Incoming Webhook 完整地址
+  enableTeams: false
+  teams: ""

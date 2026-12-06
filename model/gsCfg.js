@@ -37,8 +37,12 @@ class GsCfg {
     const raw = fs.readFileSync(file, "utf8")
     const doc = YAML.parseDocument(raw)
     for (let [ key, value ] of Object.entries(fields)) {
+      // 带点号的 key（push.wecom 这类）要按层级写入：
+      // doc.set 只认顶层，会把 "push.wecom" 写成字面 key，代码读不到
+      const path = String(key).split(".")
+      if (path.length > 1) doc.setIn(path, value)
       // 匹配到已有 key 就就地改值，注释与顺序都不动；没有才追加
-      doc.set(key, value)
+      else doc.set(key, value)
     }
     // 先写临时文件再重命名，避免写一半被读到
     const tmp = `${file}.tmp`

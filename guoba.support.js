@@ -19,6 +19,119 @@ const isJsonField = key => JSON_FIELDS.some(p => String(key).startsWith(p))
 /** 兑换码在 config.yaml 里的字段，readYaml 时取出来给面板显示 */
 const YAML_FIELDS = ["isRedeem"]
 
+/**
+ * push 段是嵌套的，面板字段用 `push.xxx` 展平，写回时由 setConfigFields 按层级处理。
+ * 这里的默认值必须和 model/push.js 的 DEFAULT_CFG 保持一致，否则面板显示的值和实际行为会打架。
+ */
+const PUSH_DEFAULTS = {
+  enable: false,
+  onSign: true,
+  onError: true,
+  onRedeem: true,
+  onNote: false,
+  enableWecom: false,
+  wecom: "",
+  enableDingtalk: false,
+  dingtalk: "",
+  dingtalkSecret: "",
+  enablePushplus: false,
+  pushplus: "",
+  enableServerchan: false,
+  serverchan: "",
+  enableTelegram: false,
+  telegram: "",
+  telegramChat: "",
+  enableBark: false,
+  bark: "",
+  enableCoolpush: false,
+  coolpush: "",
+  enableTeams: false,
+  teams: ""
+}
+
+/** push 段里的布尔字段：面板可能传 "true" 字符串，写盘前统一成布尔 */
+const PUSH_BOOLS = new Set([
+  "push.enable", "push.onSign", "push.onError", "push.onRedeem", "push.onNote",
+  "push.enableWecom", "push.enableDingtalk", "push.enablePushplus", "push.enableServerchan",
+  "push.enableTelegram", "push.enableBark", "push.enableCoolpush", "push.enableTeams"
+])
+
+const toBool = v => v === true || v === "true" || v === 1 || v === "1"
+
+/** 8 个渠道：字段名与 push.js 的 enableXxx 一一对应 */
+const CHANNELS = [
+  {
+    label: "企业微信", flag: "enableWecom", field: "wecom",
+    hint: "群聊右上角 → 群机器人 → 添加机器人 → 复制 Webhook，填 ?key= 后面那串"
+  },
+  {
+    label: "钉钉", flag: "enableDingtalk", field: "dingtalk",
+    hint: "群设置 → 智能群助手 → 添加机器人，填完整 Webhook 地址（含 access_token）"
+  },
+  {
+    label: "PushPlus", flag: "enablePushplus", field: "pushplus",
+    hint: "pushplus.plus 登录后复制 token"
+  },
+  {
+    label: "Server酱", flag: "enableServerchan", field: "serverchan",
+    hint: "sct.ftqq.com 登录后复制 SendKey（SCT 开头）"
+  },
+  {
+    label: "Telegram", flag: "enableTelegram", field: "telegram",
+    hint: "@BotFather 建 bot 拿 token；chat_id 可用 @userinfobot 查，填在下面那一栏"
+  },
+  {
+    label: "Bark", flag: "enableBark", field: "bark",
+    hint: "Bark App 首页那串 key，也可以直接填完整 https://api.day.app/xxx"
+  },
+  {
+    label: "CoolPush", flag: "enableCoolpush", field: "coolpush",
+    hint: "酷推 cp.xuthus.cc 后台复制 Skey"
+  },
+  {
+    label: "Microsoft Teams", flag: "enableTeams", field: "teams",
+    hint: "频道 → 连接器 → Incoming Webhook，填完整地址"
+  }
+]
+
+/** 渠道开关 + 取值字段，一个渠道一段 */
+function channelSchemas() {
+  const out = [{ component: "Divider", label: "推送渠道（先打开开关再填内容，默认全关）" }]
+  for (const ch of CHANNELS) {
+    out.push({
+      field: `push.${ch.flag}`,
+      label: `${ch.label} · 启用`,
+      bottomHelpMessage: ch.hint,
+      component: "Switch"
+    })
+    out.push({
+      field: `push.${ch.field}`,
+      label: `${ch.label} · 内容`,
+      component: "Input",
+      componentProps: { placeholder: ch.hint }
+    })
+    if (ch.field === "dingtalk") {
+      out.push({
+        field: "push.dingtalkSecret",
+        label: "钉钉 · 加签密钥",
+        bottomHelpMessage: "安全设置里选了「加签」才需要，以 SEC 开头；没选就留空",
+        component: "Input",
+        componentProps: { placeholder: "SEC..." }
+      })
+    }
+    if (ch.field === "telegram") {
+      out.push({
+        field: "push.telegramChat",
+        label: "Telegram · chat_id",
+        bottomHelpMessage: "机器人要推到哪个会话，填 chat_id",
+        component: "Input",
+        componentProps: { placeholder: "123456789" }
+      })
+    }
+  }
+  return out
+}
+
 export function supportGuoba() {
   return {
     pluginInfo: {
@@ -69,15 +182,54 @@ export function supportGuoba() {
           label: "兑换码功能",
           bottomHelpMessage: "#使用兑换码 / *使用兑换码 / %使用兑换码。关闭后手动与自动兑换都不可用；自动兑换需用户自行发送对应前缀的 自动兑换码开启",
           component: "Switch"
-        }
+        },
+        // ---- 外部推送（存 config/config.yaml 的 push 段）----
+        // 只对主人开放：锅巴面板本身是主人权限，普通用户没有设置入口
+        { component: "Divider", label: "外部推送（结果发到微信 / 钉钉 / 手机）" },
+        {
+          field: "push.enable",
+          label: "推送总开关",
+          bottomHelpMessage: "总开关关闭时不会发出任何请求；下面的渠道开关与内容都在这个开关打开后才起作用",
+          component: "Switch"
+        },
+        {
+          field: "push.onSign",
+          label: "推送 · 三个签到结果",
+          bottomHelpMessage: "米游签到 / 米游币签到 / 云原神签到跑完后推送",
+          component: "Switch"
+        },
+        {
+          field: "push.onError",
+          label: "推送 · 任务异常",
+          bottomHelpMessage: "定时任务崩了、签到被中断时推送。最该通知的往往就是这种时候",
+          component: "Switch"
+        },
+        {
+          field: "push.onRedeem",
+          label: "推送 · 自动兑换码结果",
+          bottomHelpMessage: "只有真的兑换出结果才会推，没结果的那几轮不会刷屏",
+          component: "Switch"
+        },
+        {
+          field: "push.onNote",
+          label: "推送 · 体力提醒",
+          bottomHelpMessage: "人多时比较吵，默认关闭",
+          component: "Switch"
+        },
+        ...channelSchemas()
       ],
       getConfigData() {
-        // cfg.json 的内容照旧返回，再把 config.yaml 里的兑换码字段合并进来
+        // cfg.json 的内容照旧返回，再把 config.yaml 里的兑换码字段和 push 段合并进来
         const data = Cfg.merged()
         try {
           const yamlCfg = gsCfg.getfileYaml(`./plugins/xiaoyao-cvs-plugin/config/`, "config") || {}
           for (const key of YAML_FIELDS) {
             if (yamlCfg[key] !== undefined) data[key] = yamlCfg[key]
+          }
+          // 嵌套的 push 段按 push.xxx 展平，字段名与上面 schema 一一对应
+          const push = yamlCfg.push && typeof yamlCfg.push === "object" ? yamlCfg.push : {}
+          for (const [ key, def ] of Object.entries(PUSH_DEFAULTS)) {
+            data[`push.${key}`] = push[key] === undefined ? def : push[key]
           }
         } catch (e) {
           Bot.logger.error(`[锅巴] 读取 config.yaml 失败：${e.message}`)
@@ -88,8 +240,10 @@ export function supportGuoba() {
         const jsonPart = {}
         const yamlPart = {}
         for (let [ key, value ] of Object.entries(data)) {
-          if (isJsonField(key)) jsonPart[key] = value
-          else yamlPart[key] = value
+          // 面板上的 Switch 有时传字符串，先归一，否则 yaml 里会出现 enable: "true"
+          const val = PUSH_BOOLS.has(key) ? toBool(value) : value
+          if (isJsonField(key)) jsonPart[key] = val
+          else yamlPart[key] = val
         }
 
         for (let [ keyPath, value ] of Object.entries(jsonPart)) {
@@ -98,6 +252,7 @@ export function supportGuoba() {
 
         if (Object.keys(yamlPart).length) {
           try {
+            // push.xxx 这类点路径由 setConfigFields 按层级写入，注释与其它段都不动
             gsCfg.setConfigFields(yamlPart)
           } catch (e) {
             Bot.logger.error(`[锅巴] 写入 config.yaml 失败：${e.message}`)
