@@ -137,16 +137,44 @@ export default class miHoYoApi {
 			return false
 		}
 		if (!response.ok) {
-			Bot.logger.error(`[接口][${type}][${this.e.uid}] ${response.status} ${response.statusText}`)
+			// 非 2xx 有两种，处理方式完全不同：
+			//   429 / 503：限流或网关过载，等一会儿重试就能好 —— 上层必须知道这一点
+			//   403：WAF 拦截（bbs 写接口缺 Origin/Referer 时就是它，响应是裸文本）
+			// 原来一律 return false，而 false 没有 message，上层那条
+			// `String(res.message).includes("Too Many Requests")` 的分支永远进不去：
+			// 限流时不但不会等 30 秒，还会立刻重试，越重试越被限。
+			const status = Number(response.status)
+			let raw = ""
+			try {
+				raw = await response.text()
+			} catch {
+				// 读不到 body 不影响判断，状态码本身已经说明问题
+			}
+			const snippet = String(raw).slice(0, 200).replace(/\s+/g, " ").trim()
+			Bot.logger.error(`[接口][${type}][${this.e.uid}] HTTP ${status} ${response.statusText} ${snippet}`)
+			if (status === 429 || status === 503 || /too many requests/i.test(snippet)) {
+				return {
+					// 用一个不会和业务码撞车的负数，日志里一眼能看出是 HTTP 层
+					retcode: -1000 - status,
+					message: snippet || "Too Many Requests",
+					httpStatus: status,
+					api: type
+				}
+			}
 			return false
 		}
 
-		let res = await response.text();
-		// Bot.logger.mark(`[接口][${type}][${this.e.uid}] ${Date.now() - start}ms\n${res}`)
-		if (res.startsWith('(')) {
-			res = JSON.parse((res).replace(/\(|\)/g, ""))
-		} else {
-			res = JSON.parse(res)
+		let raw = await response.text();
+		// Bot.logger.mark(`[接口][${type}][${this.e.uid}] ${Date.now() - start}ms\n${raw}`)
+		// 米游社在限流 / 网关异常时会返回纯文本（Too Many Requests）或 HTML 错误页，
+		// 状态码不一定是 4xx。原来直接 JSON.parse，抛 SyntaxError 会打断整条调用链，
+		// 上层只看到「Unexpected token 'T'」，既不知道是限流也拿不到重试依据。
+		let res
+		try {
+			res = JSON.parse(raw.startsWith('(') ? raw.replace(/\(|\)/g, "") : raw)
+		} catch (error) {
+			Bot.logger.error(`[接口][${type}][${this.e.uid}] 返回非 JSON（HTTP ${response.status}）：${String(raw).slice(0, 120)}`)
+			return false
 		}
 		if (!res) {
 			Bot.logger.mark('mys接口没有返回')

@@ -15,6 +15,12 @@ let cfgMap = {
 let sysCfgReg = `^#逍遥设置\\s*(${lodash.keys(cfgMap).join("|")})?\\s*(.*)$`
 
 export const rule = {
+  testPrivate: {
+    hashMark: true,
+    // 临时的自测入口：验证完就删（连同 apps/index.js 里的导出）
+    reg: "^#*(测试私聊|私聊测试)$",
+    describe: "【#管理】（临时）检测私聊回报通道"
+  },
   updateMiaoPlugin: {
     hashMark: true,
     reg: "^#逍遥插件(强制)?更新",
@@ -43,21 +49,22 @@ export async function sysCfg(e, { render }) {
   let regRet = cfgReg.exec(e.msg)
   if (!regRet) return true
 
-  if (regRet[2]) {
-    let val = regRet[3] || ""
-    let cfgKey = cfgMap[regRet[2]]
+  // sysCfgReg 只有两个捕获组：1=配置名，2=值。
+  // 原来拿 regRet[2]（其实是值）去 cfgMap 里查配置名、拿 regRet[3]（不存在）当值，
+  // 两个都错位了一格：cfgMap["关闭"] 恒为 undefined，所以 #逍遥设置体力关闭 这类指令
+  // 一律静默失效，只有渲染卡片能正常出来，看着像「指令没反应」。
+  let cfgKey = cfgMap[regRet[1]]
+  let val = (regRet[2] || "").trim()
 
-    if (cfgKey === "sys.scale") {
-      val = Math.min(200, Math.max(50, val * 1 || 100))
-    } else if (cfgKey === "mb.len") {
-      val = Math.min(2, Math.max(val, 0))
-    } else if (cfgKey === "mhy.qrcode") {
-      val = Math.min(3, Math.max(val, 0))
+  if (cfgKey) {
+    if (cfgKey === "mb.len" || cfgKey === "mhy.qrcode") {
+      // 数字档位：没给值就保持原样，别把用户已经调好的值清成 0
+      const max = cfgKey === "mb.len" ? 2 : 3
+      const num = parseInt(val, 10)
+      if (!Number.isNaN(num)) Cfg.set(cfgKey, Math.min(max, Math.max(num, 0)))
     } else {
-      val = !/关闭/.test(val)
+      Cfg.set(cfgKey, !/关闭/.test(val))
     }
-
-    if (cfgKey) Cfg.set(cfgKey, val)
   }
 
   let cfg = {
@@ -86,6 +93,60 @@ const checkAuth = async function(e) {
   })
 }
 
+/**
+ * 临时自测：#测试私聊
+ *
+ * 私聊回报通道在 QQ 官方机器人下有一堆前提（好友表为空、数字 QQ 要映射成
+ * OpenID、群成员 openid 和 C2C openid 又不是同一个），只靠看日志判断太慢。
+ * 这个指令把候选 id 逐个试一遍，把「哪个通了、哪个为什么没通」直接回到聊天里。
+ *
+ * 验证完就和 rule.testPrivate 一起删掉。
+ */
+export async function testPrivate(e) {
+  if (!await checkAuth(e)) return true
+  const gsCfg = (await import("../model/gsCfg.js")).default
+  const utils = (await import("../model/mys/utils.js")).default
+
+  // 这条指令在哪发的很关键：私聊场景里 e.user_id 就是 C2C openid（可以直接用来推送），
+  // 群场景里它是群成员 openid（发不了私聊）
+  const isPrivate = !!(e.isPrivate || e.message_type === "private" || e.sub_type === "friend"
+    || (!e.group_id && e.user_id))
+  const selfId = String(e.user_id ?? "").trim()
+
+  const ids = await gsCfg.getMasterIds()
+  if (isPrivate && selfId && !ids.includes(selfId)) ids.unshift(selfId)
+  if (!ids.length) return e.reply("配置里 masterQQ 是空的，没有可用的发送对象")
+
+  const trace = []
+  const stamp = new Date().toLocaleString("zh-CN", { hour12: false })
+  const sent = await utils.relpyPrivate(
+    ids,
+    `【私聊通道自测】\n发送时间：${stamp}\n收到这条就说明私聊回报能用了。`,
+    { trace }
+  )
+
+  const hit = trace.find(t => t.ok)
+  // 私聊里自己发出来的那条通了 = 拿到了可以长期使用的 C2C openid，存下来
+  const saved = !!(sent && isPrivate && hit && hit.id === selfId && gsCfg.setMasterPrivateId(selfId))
+
+  const lines = ids.map(id => {
+    const one = trace.find(t => t.id === id)
+    if (!one) return `· ${id}：未尝试（前面已经送达）`
+    const tag = id === selfId && isPrivate ? "（本次私聊的 openid）" : ""
+    return one.ok ? `✅ ${id}${tag}：已送达` : `❌ ${id}${tag}：${one.error}`
+  })
+  const head = sent
+    ? "私聊发送结果：成功 ✅ 去 QQ 私聊看看有没有那条测试消息"
+    : "私聊发送结果：全部失败 ❌"
+  const tip = sent
+    ? (saved
+      ? "已把这条私聊 openid 记到 data/private-openid.json，以后定时任务直接用它（不用再私聊我一次）"
+      : "（这条指令在群里发也算，送达的是配置里的候选 id；想让它长期可用，请在私聊里发一次本指令）")
+    : "如果配置里那串 openid 是从群消息场景记下来的，C2C 私聊用不了它：先私聊我随便发一句话，再**在私聊里**发一次本指令"
+
+  return e.reply(`${head}\n${lines.join("\n")}\n${tip}`)
+}
+
 const getStatus = function(rote, def = true) {
   if (Cfg.get(rote, def)) {
     return "<div class=\"cfg-status\" >已开启</div>"
@@ -101,8 +162,12 @@ export async function updateMiaoPlugin(e) {
   let isForce = e.msg.includes("强制")
   let command = "git  pull"
   if (isForce) {
-    command = "git  checkout . && git  pull"
-    e.reply("正在执行强制更新操作，请稍等")
+    // 强制更新原来是 `git checkout . && git pull`：checkout . 会**直接丢弃**工作区
+    // 所有未提交改动，用户自己改过的配置/代码没有任何提示就没了，且无法恢复。
+    // 改成 stash：一样能回到干净的远端状态，但改动留在 git stash 里，
+    // 事后 git stash list / git stash pop 能捞回来。保不住的东西不该被静默删掉。
+    command = "git stash push -u -m xiaoyao-force-update && git  pull"
+    e.reply("正在执行强制更新操作，请稍等\n本地未提交的改动会存入 git stash（可用 git stash list 查看）")
   } else {
     e.reply("正在执行更新操作，请稍等")
   }
@@ -122,9 +187,26 @@ export async function updateMiaoPlugin(e) {
       qq: e.user_id
     }), { EX: 30 })
     timer = setTimeout(function() {
-      let restart = "npm run start"
-      if (process.argv[1].includes("pm2")) restart = "npm run restart"
-      exec(restart, function(err, out) {
+      // 判断依据从 process.argv[1] 改成 process.env.pm_id：
+      //   argv[1] 是入口脚本路径（F:\Miao-Yunzai\app.js），里面永远不会出现 "pm2"，
+      //   所以原来这个 if 恒不成立，不管怎么跑都会落到 `npm run start`。
+      //   而本机 package.json 里 start = `pm2 start ./config/pm2/pm2.json`：
+      //     - 已经在 pm2 下：会因同名进程已存在而报错
+      //     - 手动 `node app` 前台跑：会**再起一份**，两个 bot 同时在线，
+      //       签到、推送、回复全部双份
+      //   pm_id 只有 pm2 托管时才存在，是可靠判据。
+      const underPm2 = process.env.pm_id !== undefined
+      if (!underPm2) {
+        // 前台手动运行没法自己重启：exec 一个 pm2 start 只会造成双开，
+        // 直接告诉用户怎么做，别偷偷多起一个进程
+        e.reply(
+          "当前是手动前台运行，无法自动重启。\n" +
+          "请按 Ctrl+C 结束当前进程后重新执行 node app 以应用新版逍遥插件。"
+        )
+        Bot.logger.mark("[更新] 手动运行模式，跳过自动重启，请自行重启")
+        return true
+      }
+      exec("npm run restart", function(err, out) {
         if (err) {
           e.reply("自动重启失败，请手动重启以应用新版逍遥插件。\nError code: " + err.code + "\n" + err.stack + "\n")
           Bot.logger.error(`重启失败\n${err.stack}`)
@@ -148,8 +230,11 @@ export async function updateTemp(e) {
     e.reply("开始尝试更新，请耐心等待~")
     command = "git pull"
     if (e.msg.includes("强制")) {
-      command = "git  checkout . && git  pull"
-      e.reply("正在执行强制更新操作，请稍等")
+      // 和 updateMiaoPlugin 同一个问题：checkout . 会静默丢弃用户对模板的本地改动。
+      // 这里操作的是 BJT-Templet 模板仓库，用户改过模板（配色、布局）的情况很常见，
+      // 一律改 stash，改动能捞回来。
+      command = "git stash push -u -m xiaoyao-template-force-update && git pull"
+      e.reply("正在执行强制更新操作，请稍等\n本地未提交的改动会存入 git stash（可用 git stash list 查看）")
     } else {
       e.reply("正在执行更新操作，请稍等")
     }

@@ -31,7 +31,8 @@ export async function Note(e, {
     if (e.msg.replace(/全|全部/g, "多").includes("多")) {
       let ck = await gsCfg.getBingCkSingle(e.user_id)
       if (Object.keys(ck).length == 0) {
-        e.reply("请先【#绑定cookie】")
+        // V3 已经不用手动填 cookie 了，绑定统一走扫码
+        e.reply("请先【#扫码绑定】\n绑定后即可用 #全部体力 查询名下所有账号")
         return true
       }
       let sendMsg = []
@@ -42,10 +43,19 @@ export async function Note(e, {
       if (Object.keys(ck).length > 1) {
         e._reply("多账号体力查询中请稍等...")
       }
+      let fail = []
       for (let item of Object.keys(ck)) {
-        let res = await (await e.runtime.createMysApi(ck[item].uid, ck[item].ck)).getData("dailyNote")
-        await notes.getNote(ck[item].ck, ck[item].uid, res, { render })
+        let one = ck[item]
+        let res = await (await e.runtime.createMysApi(one.uid, one.ck)).getData("dailyNote")
+        // 单个账号失败不能静默：getNote 拿到非 0 的响应会直接 return，
+        // 用户看到的就是「查了但一张图都没有」，也不知道是哪个号的问题
+        if (!res || res.retcode !== 0) {
+          fail.push(`${one.ltuid || item}：${res?.message || "接口无响应"}`)
+          continue
+        }
+        await notes.getNote(one.ck, one.uid, res, { render })
       }
+      if (fail.length) sendMsg.push(`以下账号查询失败：\n${fail.join("\n")}`)
       e._reply(sendMsg)
       return true
     }
@@ -165,6 +175,9 @@ export async function DailyNoteTask() {
     let group = notes.noteCfg[item]
     if (!group?.isTask) continue
     let taskUser = group.task
+    // 老配置里 task 可能是空值或不是数组（手改过 note.yaml），
+    // for...of 一个 undefined 会直接抛，整轮推送连一个群都发不出去
+    if (!Array.isArray(taskUser) || taskUser.length === 0) continue
     for (let i of taskUser) {
       let e = {
         user_id: i,
@@ -176,8 +189,25 @@ export async function DailyNoteTask() {
       // 今天已经提醒
       let sendkey = `xiaoyao:dailyNote:send:${i}`
       let send = await redis.get(sendkey)
-      if (!Bot.pickGroup(item).pickMember(i) || send) continue
-      let sendMsg = [ segment.at(i * 1), "哥哥（姐姐）你的体力快满了哦~" ]
+      // 官方机器人（QQBot）的群号和用户号都是 OpenID，Bot.pickGroup() 拿到的
+      // 对象上没有 pickMember 方法，直接调用会抛 TypeError，整轮推送就此中断——
+      // 表现成「第一个群之后的群全部收不到提醒」，而且只在官方机器人下复现。
+      // 这里只做「能校验就校验」：拿不到成员列表就按在群里处理，交给发送环节兜底。
+      let groupObj = null
+      let inGroup = true
+      try {
+        groupObj = Bot.pickGroup(item)
+        if (typeof groupObj?.pickMember === "function") {
+          inGroup = !!groupObj.pickMember(i)
+        }
+      } catch {
+        inGroup = true
+      }
+      if (!inGroup || send) continue
+      // i * 1 在 OpenID 下是 NaN，segment.at(NaN) 会拼出 [CQ:at,qq=NaN]。
+      // 纯数字（QQ 号）才转数字，其余原样传，和 sign.js 里 segment.at(e.user_id) 保持一致
+      let at = /^\d+$/.test(String(i)) ? segment.at(Number(i)) : segment.at(i)
+      let sendMsg = [ at, "哥哥（姐姐）你的体力快满了哦~" ]
       e.reply = (msg) => {
         sendMsg.push(msg)
       }
@@ -197,10 +227,28 @@ export async function DailyNoteTask() {
         render
       })
       if (!task) {
+        // 一个群发送失败不该中断整轮：后面的群还得照常提醒。
+        // CD 写在发送成功之后——发失败了还记 12 小时，等于这一轮白提醒。
+        //
+        // 原来有两处漏：
+        //   1. groupObj?.sendMsg(...) 用的是可选链，Bot.pickGroup() 拿不到群时
+        //      整句静默变成 undefined，代码照旧往下走，写 12h CD 并计入「已提醒」，
+        //      群里其实一条都没发出去。发没发成必须显式判断。
+        //   2. 没 await。sendMsg 是异步的，抛错变成 unhandledRejection 打不到
+        //      这里的 catch，CD 依然会被写上。必须 await 才能真的拦住。
+        if (!groupObj || typeof groupObj.sendMsg !== "function") {
+          Bot.logger.error(`[体力推送] 群 ${item} 拿不到可发送的群对象，跳过（不记 CD，下轮重试）`)
+          continue
+        }
+        try {
+          await groupObj.sendMsg(sendMsg)
+        } catch (err) {
+          Bot.logger.error(`[体力推送] 群 ${item} 发送失败：${err.message}`)
+          continue
+        }
         redis.set(sendkey, "1", {
           EX: sendCD
         })
-        Bot.pickGroup(item).sendMsg(sendMsg)
         sent.push(String(i))
       }
     }

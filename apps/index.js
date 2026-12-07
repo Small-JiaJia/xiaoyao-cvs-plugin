@@ -3,7 +3,7 @@ import schedule from "node-schedule"
 import gsCfg from "../model/gsCfg.js"
 import { versionInfo, help } from "./help.js"
 import { Note, DailyNoteTask, Note_appoint, noteTask, pokeNote } from "./Note.js"
-import { rule as adminRule, sysCfg, updateTemp, updateMiaoPlugin } from "./admin.js"
+import { rule as adminRule, sysCfg, updateTemp, updateMiaoPlugin, testPrivate } from "./admin.js"
 import { rule as userRule, delSign, updCookie, userInfo, gclog, mytoken, gcPaylog, bindStoken, bindLogin_ticket, cloudToken } from "./user.js"
 import { rule as signRule, sign, bbsSign, cloudSign, seach, cookiesDocHelp, signTask } from "./sign.js"
 import { rule as topupLoginRule, qrCodeLogin, UserPassMsg } from "./mhyTopUpLogin.js"
@@ -12,6 +12,7 @@ import { pushMessage } from "../model/push.js"
 
 export {
   updateTemp,
+  testPrivate,
   delSign,
   gcPaylog,
   cloudSign,
@@ -82,7 +83,14 @@ lodash.forEach(rule, r => {
   r.hashMark = true
 })
 
-task()
+// task() 是 async，顶层直接调用返回的 Promise 没人接：
+// config.yaml 缺失、cron 非法、gsCfg 抛错都会变成 unhandledRejection，
+// 而这个文件是在插件加载阶段被 import 的，等于「装插件把 bot 带崩」。
+// 注册失败只该是「定时任务不跑」，不该是「进程退出」。
+task().catch(err => {
+  Bot.logger.error(`[定时任务] 注册失败：${err?.message || err}`)
+  Bot.logger.debug(`[定时任务] ${err?.stack || ""}`)
+})
 
 /**
  * 定时任务的安全执行器
@@ -129,20 +137,61 @@ function reportTaskError(name, err) {
 async function task() {
   if (typeof test != "undefined") return
   let set = gsCfg.getfileYaml(`${_path}/plugins/xiaoyao-cvs-plugin/config/`, "config")
-  schedule.scheduleJob(set.mysBbsTime, safeTask("米游币签到", () => {
+  scheduleSafe("米游币签到", set.mysBbsTime, () => {
     if (set.ismysSign) return signTask("bbs")
-  }))
-  schedule.scheduleJob(set.allSignTime, safeTask("米游签到", () => {
+  })
+  scheduleSafe("米游签到", set.allSignTime, () => {
     if (set.isSign) return signTask("mys")
-  }))
-  schedule.scheduleJob(set.cloudSignTime, safeTask("云原神签到", () => {
+  })
+  scheduleSafe("云原神签到", set.cloudSignTime, () => {
     if (set.isCloudSign) return signTask("cloud")
-  }))
-  schedule.scheduleJob(set.noteTask, safeTask("体力推送", () => {
+  })
+  scheduleSafe("体力推送", set.noteTask, () => {
     if (set.isNoteTask) return DailyNoteTask()
-  }))
+  })
   // 自动兑换码：官方前瞻直播码只在开播前后几小时存在，10 分钟检查一次足够
-  schedule.scheduleJob(set.redeemTask || "0 */10 * * * ?", safeTask("自动兑换码", () => redeemAutoTask()))
+  scheduleSafe("自动兑换码", set.redeemTask || "0 */10 * * * ?", () => redeemAutoTask())
+}
+
+/**
+ * 注册定时任务，并确认它真的注册上了
+ *
+ * node-schedule 对非法 cron **不抛错，只返回 null**（空字符串 "" 甚至能被当成
+ * 「立刻执行」）。原来这里不接返回值，用户把 config 里的时间改成 25:00 或者
+ * 写了个 6 段的旧式表达式，表现就是「签到再也没跑过」，日志里一个字都没有，
+ * 只能靠人肉猜。注册失败必须留一条明确的日志。
+ *
+ * @param {string} name 任务名
+ * @param {string} expr cron 表达式
+ * @param {Function} fn 任务函数
+ */
+function scheduleSafe(name, expr, fn) {
+  // 空表达式要单独拦：实测 node-schedule 对 "" 不返回 null，而是返回一个
+  // 永远不会触发的 job 对象，只靠返回值判断抓不到，任务照样静默消失
+  const cron = String(expr ?? "").trim()
+  if (!cron) {
+    Bot.logger.error(
+      `[定时任务][${name}] cron 表达式为空，该任务不会执行。` +
+      `请检查 plugins/xiaoyao-cvs-plugin/config/config.yaml`
+    )
+    return null
+  }
+  let job = null
+  try {
+    job = schedule.scheduleJob(cron, safeTask(name, fn))
+  } catch (err) {
+    Bot.logger.error(`[定时任务][${name}] cron 表达式 "${cron}" 非法：${err?.message || err}`)
+    return null
+  }
+  if (!job) {
+    Bot.logger.error(
+      `[定时任务][${name}] cron 表达式 "${cron}" 未被接受，该任务不会执行。` +
+      `请检查 plugins/xiaoyao-cvs-plugin/config/config.yaml`
+    )
+    return null
+  }
+  Bot.logger.debug(`[定时任务][${name}] 已注册：${cron}`)
+  return job
 }
 
 export { rule }

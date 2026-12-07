@@ -39,7 +39,8 @@ try {
           currentVersion = v
         } else {
           changelogs.push(temp)
-          if (/0\s*$/.test(v) && versionCount > 0) {
+          // 大版本分界只认 x.y.0；原来的 /0\s*$/ 会连 1.4.10、1.4.20 一起误判
+          if (/\.\d+\.0$/.test(v) && versionCount > 0) {
             versionCount = 0
           } else {
             versionCount--

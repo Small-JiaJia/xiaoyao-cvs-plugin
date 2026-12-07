@@ -3,6 +3,7 @@ import { promisify } from "node:util"
 import YAML from "yaml"
 import lodash from "lodash"
 import { isV3 } from "../components/Changelog.js"
+import { readMysUsers } from "./mys/orm.js"
 const plugin = "xiaoyao-cvs-plugin"
 /**
  * 配置文件
@@ -67,6 +68,68 @@ class GsCfg {
       qq = BotConfig.masterQQ[0]
     }
     return qq
+  }
+
+  /**
+   * 主人的全部 id（配置里通常同时有数字 QQ 和 OpenID 两行）
+   *
+   * 只取 masterQQ[0] 在 QQ 官方机器人下是发不出去的：qq-group-bot 只认 OpenID，
+   * 数字 QQ 要先去映射表查 OpenID，查不到直接抛「尚未绑定 C2C 用户 OpenID」。
+   * 而 OpenID 那一条往往就是配置里的第二行，所以这里返回整个数组，
+   * 由 relpyPrivate 逐个尝试。
+   *
+   * 另外 `#测试私聊` 在私聊里验证成功后会把真正的 C2C openid 存到
+   * data/private-openid.json（群成员 openid 和私聊 openid 不是同一个值，
+   * 不能互转，只能记下来），这里放到最前面优先用。
+   */
+  async getMasterIds() {
+    let list = []
+    try {
+      if (isV3) {
+        const config = (await import(`file://${_path}/lib/config/config.js`)).default
+        list = config.masterQQ || []
+      } else {
+        // eslint-disable-next-line no-undef
+        list = BotConfig.masterQQ || []
+      }
+    } catch (err) {
+      Bot.logger.warn(`[私聊] 读取主人 id 失败：${err?.message || err}`)
+    }
+    if (!Array.isArray(list)) list = [list]
+    const ids = list.map(v => String(v ?? "").trim()).filter(Boolean)
+    // 已验证过的私聊 openid 放最前面：配置里的纯数字 QQ 在官方机器人下必然失败，
+    // 先试它等于每次白白多抛一次「尚未绑定 C2C 用户 OpenID」
+    const saved = this.getMasterPrivateId()
+    if (saved) return [saved, ...ids.filter(id => id !== saved)]
+    return ids
+  }
+
+  /** 读「已验证的主人私聊 openid」；没有就是空串 */
+  getMasterPrivateId() {
+    try {
+      const file = `${_path}/plugins/xiaoyao-cvs-plugin/data/private-openid.json`
+      const data = JSON.parse(fs.readFileSync(file, "utf8"))
+      return String(data?.master ?? "").trim()
+    } catch {
+      return ""
+    }
+  }
+
+  /** 记下「已验证的主人私聊 openid」，供下次启动直接用 */
+  setMasterPrivateId(openid) {
+    const id = String(openid ?? "").trim()
+    if (!id) return false
+    try {
+      const dir = `${_path}/plugins/xiaoyao-cvs-plugin/data`
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
+      const file = `${dir}/private-openid.json`
+      fs.writeFileSync(file, JSON.stringify({ master: id, updatedAt: new Date().toISOString() }, null, 2), "utf8")
+      Bot.logger.mark(`[私聊] 已记住主人私聊 openid(${id.slice(0, 8)}…)`)
+      return true
+    } catch (err) {
+      Bot.logger.warn(`[私聊] 保存主人私聊 openid 失败：${err?.message || err}`)
+      return false
+    }
   }
 
   /** 读取用户绑定的ck */
@@ -168,7 +231,21 @@ class GsCfg {
     return ck
   }
 
-  getBingCkSingle(userId) {
+  /**
+   * 取某个 qq 名下所有可用于「体力便笺」的账号
+   *
+   * V3 的绑定关系在数据库里（Users.ltuids + MysUsers.ck/uids），
+   * `data/MysCookie/*.yaml` 是 V2 的旧存储，V3 升级时那份目录就已经不存在了。
+   * 原来只读 yaml，于是 #全部体力 在 V3 下永远返回空，用户明明扫码绑过也一直被
+   * 提示「请先绑定cookie」——这就是「多账号体力怎么都用不了」的根因。
+   * 这里改成优先读库，读不到再退回 yaml 兼容还没升级的老部署。
+   *
+   * @returns {Promise<Object>} { [ltuid]: { uid, ck, ltuid } }
+   */
+  async getBingCkSingle(userId) {
+    const fromDb = await this.getCkFromDb(userId)
+    if (!lodash.isEmpty(fromDb)) return fromDb
+
     let file = `./data/MysCookie/${userId}.yaml`
     try {
       let ck = fs.readFileSync(file, "utf-8")
@@ -177,6 +254,20 @@ class GsCfg {
     } catch (error) {
       return {}
     }
+  }
+
+  /** 从数据库拼出体力便笺要用的账号表 */
+  async getCkFromDb(userId) {
+    const accounts = await readMysUsers(userId)
+    let ck = {}
+    for (let item of accounts) {
+      // 体力便笺是原神的接口，只认原神 uid；
+      // 只绑了星铁/绝区零的账号没有 current_resin 可查，直接跳过
+      const uid = item.uids?.gs?.[0] || ""
+      if (!uid || !item.ck) continue
+      ck[item.ltuid] = { uid, ck: item.ck, ltuid: item.ltuid }
+    }
+    return ck
   }
 
   getBingCookie(userId) {

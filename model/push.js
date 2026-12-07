@@ -90,16 +90,21 @@ export function normalizePushConfig(raw = {}) {
   return cfg
 }
 
+/** 配置文件路径：推送配置和签到开关都从这一份里读 */
+function configFile() {
+  // _path 是框架注入的全局；没有它就退回工作目录（单元测试里会走到这一支）
+  const base = typeof _path !== "undefined"
+    ? `${_path}/plugins/xiaoyao-cvs-plugin/config/`
+    : "./plugins/xiaoyao-cvs-plugin/config/"
+  return `${base}config.yaml`
+}
+
 /** 每次推送都现读配置：改完 yaml 不必重启就能生效 */
 export function readPushConfig() {
   try {
-    // _path 是框架注入的全局；没有它就退回工作目录（单元测试里会走到这一支）
-    const base = typeof _path !== "undefined"
-      ? `${_path}/plugins/xiaoyao-cvs-plugin/config/`
-      : "./plugins/xiaoyao-cvs-plugin/config/"
     // 不走 gsCfg：那条链会 import components，把框架全局也拖进来，
     // 让这个模块没法单独跑测试
-    const yaml = YAML.parse(fs.readFileSync(`${base}config.yaml`, "utf8"))
+    const yaml = YAML.parse(fs.readFileSync(configFile(), "utf8"))
     return normalizePushConfig(yaml?.push)
   } catch (err) {
     globalThis.Bot?.logger?.warn?.(`[推送] 读取配置失败：${err?.message || err}`)
@@ -143,6 +148,22 @@ const chunkByBytes = (text, limit) => chunkText(text, limit, s => Buffer.byteLen
 /** Telegram / Bark 不认 markdown，把加粗标记去掉，避免满屏星号 */
 export function toPlain(text) {
   return String(text ?? "").replace(/\*\*/g, "")
+}
+
+/**
+ * markdown 渠道（企业微信 / 钉钉 / PushPlus / Server酱 / Teams）把单个换行
+ * 当软换行吞掉，整段内容会挤成一行。这里把每个非空行之间补成空行，
+ * 同时去掉行尾空白、折叠连续空行，保证「一条一行」在手机上真的换行。
+ */
+export function toMarkdown(text) {
+  const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n")
+  const out = []
+  for (const line of lines) {
+    const t = line.replace(/\s+$/, "")
+    if (!t.trim()) continue
+    out.push(t)
+  }
+  return out.join("\n\n")
 }
 
 /**
@@ -202,8 +223,9 @@ async function sendWecom(target, title, content) {
   const url = isUrl(target)
     ? target
     : `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=${encodeURIComponent(target)}`
-  // 企业微信单条上限 4096 字节（中文一个字 3 字节），留出余量
-  for (const part of chunkByBytes(content, 3800)) {
+  // 企业微信单条上限 4096 字节（中文一个字 3 字节），留出余量；
+  // 先做换行处理再切块，避免切在补空行的位置上
+  for (const part of chunkByBytes(toMarkdown(content), 3800)) {
     const ret = await postJson(url, { msgtype: "markdown", markdown: { content: part } })
     if (ret?.errcode) throw new Error(`errcode ${ret.errcode} ${ret.errmsg || ""}`)
   }
@@ -220,16 +242,33 @@ async function sendDingtalk(target, title, content, secret) {
     url = u.toString()
   }
   // 钉钉 markdown 上限 20000 字符，正常不会被切
-  for (const part of chunkText(content, 18000)) {
+  for (const part of chunkText(toMarkdown(content), 18000)) {
     const ret = await postJson(url, { msgtype: "markdown", markdown: { title, text: part } })
     if (ret?.errcode) throw new Error(`errcode ${ret.errcode} ${ret.errmsg || ""}`)
   }
 }
 
 async function sendPushplus(target, title, content) {
-  const url = isUrl(target) ? target : "https://www.pushplus.plus/send"
-  const token = isUrl(target) ? "" : target
-  for (const part of chunkText(content, 8000)) {
+  // pushplus 的凭据只有 token 一种形态：POST 固定地址、token 放 body。
+  // 允许填完整 URL 是为了照顾自建反代，但 token 依然必须有。
+  // 原来这里遇到完整 URL 直接把 token 置空，请求能发出去但固定回
+  // 「token不能为空」，用户只看到一句 code 9xx，根本猜不到是自己少填了。
+  let url = "https://www.pushplus.plus/send"
+  let token = String(target || "").trim()
+  if (isUrl(target)) {
+    url = target
+    try {
+      const u = new URL(target)
+      // 完整地址里带了 ?token=xxx 就直接用，顺手从 URL 上摘掉（凭据不留在 query 里）
+      token = u.searchParams.get("token") || ""
+      u.searchParams.delete("token")
+      url = u.toString()
+    } catch {
+      token = ""
+    }
+  }
+  if (!token) throw new Error("pushplus 缺少 token（填完整地址时需带上 ?token=xxx）")
+  for (const part of chunkText(toMarkdown(content), 8000)) {
     const ret = await postJson(url, { token, title, content: part, template: "markdown" })
     // pushplus 成功固定回 code=200（可能是字符串），其余一律算失败
     if (Number(ret?.code) !== 200) throw new Error(`code ${ret?.code} ${ret?.msg || ""}`)
@@ -238,7 +277,7 @@ async function sendPushplus(target, title, content) {
 
 async function sendServerchan(target, title, content) {
   const url = isUrl(target) ? target : `https://sctapi.ftqq.com/${encodeURIComponent(target)}.send`
-  for (const part of chunkText(content, 8000)) {
+  for (const part of chunkText(toMarkdown(content), 8000)) {
     const ret = await postJson(url, { title, desp: part })
     if (Number(ret?.code) !== 0) throw new Error(`code ${ret?.code} ${ret?.message || ret?.info || ""}`)
   }
@@ -271,7 +310,7 @@ async function sendCoolpush(target, title, content) {
 async function sendTeams(target, title, content) {
   // Teams 只认完整 webhook 地址，没有「只填 key」这种形态
   if (!isUrl(target)) throw new Error("teams 需要完整 webhook 地址")
-  for (const part of chunkText(content, 20000)) {
+  for (const part of chunkText(toMarkdown(content), 20000)) {
     // MessageCard 是 Teams 仍在兼容的格式；成功时回一个文本 "1"，不是 JSON
     await postJson(target, {
       "@type": "MessageCard",
@@ -346,5 +385,155 @@ export async function pushMessage(scene, title, content) {
     // 推送永远不许把调用方带崩
     globalThis.Bot?.logger?.warn?.(`[推送] 异常：${err?.message || err}`)
     return { sent: [], failed: [{ name: "-", message: String(err?.message || err) }] }
+  }
+}
+
+/* ---------------- 三大签到合并外推 ----------------
+ *
+ * 云原神 04:30、米游币 05:15、米游签到 06:15 各推一条，Server酱免费额度
+ * 只有 5 条/天，三条就吃掉大半。改成把结果攒在内存里，等到今天该跑的任务
+ * 都上报后合成一条发出去（各渠道仍然是同一条内容）。
+ *
+ * 合并只针对「定时任务」；手动触发的指令仍然立刻推，否则要等到明天
+ * 才收到自己刚触发那一轮的结果。
+ */
+
+const SIGN_SCENES = ["cloud", "bbs", "sign"]
+const SIGN_TITLES = { cloud: "云原神签到", bbs: "米游币签到", sign: "米游签到" }
+// 异常兜底：某个任务开了但一直没上报结果（没账号、中途退出），
+// 最多等这么久就把已收到的先发出去，不能攒到第二天
+const GROUP_TIMEOUT = 4 * 60 * 60 * 1000
+
+let group = { date: "", label: "", parts: new Map(), timer: null }
+
+function dateKey() {
+  const d = new Date()
+  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`
+}
+
+function monthDay() {
+  const d = new Date()
+  return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`
+}
+
+function clearGroupTimer() {
+  if (group.timer) {
+    clearTimeout(group.timer)
+    group.timer = null
+  }
+}
+
+function emptyGroup() {
+  clearGroupTimer()
+  group = { date: dateKey(), label: monthDay(), parts: new Map(), timer: null }
+}
+
+/**
+ * 今天实际会跑的签到任务：跟着 config 里的开关走。
+ * 关掉的任务不参与等待，否则合并永远等不齐、只能等 4 小时兜底。
+ */
+export function expectedSignScenes() {
+  try {
+    const yaml = YAML.parse(fs.readFileSync(configFile(), "utf8")) || {}
+    const out = []
+    if (yaml.isCloudSign) out.push("cloud")
+    if (yaml.ismysSign) out.push("bbs")
+    if (yaml.isSign) out.push("sign")
+    return out
+  } catch {
+    // 读不到配置就按「三个都跑」处理：宁可多等一会，也不要拆成两条发
+    return SIGN_SCENES.slice()
+  }
+}
+
+/** 纯拼装，便于单测：parts 可以是 Map 或普通对象 */
+export function buildSignDigest(parts, label = monthDay()) {
+  const get = (s) => String(
+    (parts instanceof Map ? parts.get(s) : parts?.[s]) ?? ""
+  ).trim()
+  const sections = []
+  for (const scene of SIGN_SCENES) {
+    const text = get(scene)
+    if (!text) continue
+    const lines = text.split("\n")
+    // 每条汇总的第一行是「xxx签到任务完成」，小标题已经写了任务名，去掉少一行
+    if (/签到任务完成\s*$/.test(lines[0] || "")) lines.shift()
+    const body = lines.join("\n").trim()
+    if (!body) continue
+    sections.push(`【${SIGN_TITLES[scene]}】\n${body}`)
+  }
+  return {
+    title: `米游社签到汇总 ${label}`,
+    content: sections.join("\n\n")
+  }
+}
+
+/** 把攒下的结果合成一条发出去；发成功才清空，重复调用不会重复发 */
+export async function flushSignDigest(reason = "") {
+  clearGroupTimer()
+  if (!group.parts.size) {
+    emptyGroup()
+    return { sent: [], failed: [], skipped: "无内容" }
+  }
+  const { title, content } = buildSignDigest(group.parts, group.label)
+  // 三个任务都只用空内容上报（比如都没有账号）时不发空壳
+  if (!content) {
+    emptyGroup()
+    return { sent: [], failed: [], skipped: "无内容" }
+  }
+  if (reason) globalThis.Bot?.logger?.mark?.(`[推送] 合并签到汇总：${reason}`)
+
+  // 原来这里是「先 emptyGroup() 再 pushMessage()」：推送渠道一失败
+  // （webhook 挂了、token 过期、网络抖一下），这一轮签到结果就彻底没了，
+  // 而且 parts 已经清空，下一轮也没东西可补发。
+  // 改成推成功再清；失败时把 parts 留着，下一轮 flush 会带上一起重发。
+  const ret = await pushMessage("sign", title, content)
+  if (ret?.failed?.length) {
+    group.retry = (group.retry || 0) + 1
+    // 连续失败到第 3 次就放弃：无限留着会让每一轮都重发同一份旧内容，
+    // 渠道恢复后用户会收到一串重复的签到汇总
+    if (group.retry >= 3) {
+      globalThis.Bot?.logger?.warn?.(`[推送] 合并签到汇总连续失败 ${group.retry} 次，丢弃本轮内容`)
+      emptyGroup()
+    } else {
+      globalThis.Bot?.logger?.warn?.(
+        `[推送] 合并签到汇总未全部送达（第 ${group.retry} 次），保留内容待下轮重发`
+      )
+    }
+  } else {
+    emptyGroup()
+  }
+  return ret
+}
+
+/**
+ * 签到任务的推送入口（替代直接 pushMessage("sign"/"bbs"/"cloud", ...)）
+ * @param {"cloud"|"bbs"|"sign"} scene
+ * @param {string} content 该任务的汇总文本
+ * @param {{immediate?: boolean}} opts immediate=true 时立刻推（手动触发用）
+ */
+export async function queueSignPush(scene, content, opts = {}) {
+  const title = SIGN_TITLES[scene] || "签到结果"
+  // 不是三大签到之一，或手动触发：走原来的单发
+  if (!SIGN_SCENES.includes(scene) || opts.immediate) {
+    return pushMessage(scene, title, content)
+  }
+  try {
+    if (group.date !== dateKey()) emptyGroup()
+    group.parts.set(scene, String(content ?? ""))
+    const expected = expectedSignScenes()
+    if (expected.length && expected.every(s => group.parts.has(s))) {
+      return flushSignDigest("今天的任务都上报了")
+    }
+    if (!group.timer) {
+      // unref：测试或退出时不被这个定时器拖住
+      group.timer = setTimeout(() => { void flushSignDigest("等待超时，先发已收到的") }, GROUP_TIMEOUT)
+      group.timer.unref?.()
+    }
+    return { sent: [], failed: [], skipped: "等待合并" }
+  } catch (err) {
+    // 合并层出任何问题都退回单发，不能让签到结果丢掉
+    globalThis.Bot?.logger?.warn?.(`[推送] 合并失败，改为单独发送：${err?.message || err}`)
+    return pushMessage(scene, title, content)
   }
 }

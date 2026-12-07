@@ -134,6 +134,11 @@ export default class note {
         resinMaxTime = ` ${resinMaxTime}`
       }
     }
+    // 未开启「探索派遣」功能、或账号还没解锁派遣时，接口不返回 expeditions 字段。
+    // 后面有两处直接用：这里的 for...of 和下面 `5 - data.expeditions.length` 补位，
+    // undefined 两处都会抛 TypeError，整条体力查询就此中断，
+    // 用户看到的是「查询失败」而不是「没有派遣数据」。统一归一成数组。
+    if (!Array.isArray(data.expeditions)) data.expeditions = []
     for (let val of data.expeditions) {
       if (val.remained_time <= 0) {
         val.percentage = 0

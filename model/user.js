@@ -14,7 +14,7 @@ import {
 import moment from 'moment'
 import { refreshCk, saveRefreshedCk, applyToUser, findStokenEntry } from './mys/ckRefresh.js'
 import { readLtuids, hasMysUser } from './mys/orm.js'
-import { pushMessage } from './push.js'
+import { queueSignPush } from './push.js'
 
 const _path = process.cwd();
 const plugin = "xiaoyao-cvs-plugin"
@@ -382,9 +382,11 @@ export default class user {
                                     signMsg = `${item.nickname}-${item.game_uid}:验证码失败~\n`
                                 }
 
-                            } else if (String(res?.message || "").includes("Too Many Requests")) {
+                            } else if ([429, 503].includes(res?.httpStatus) || String(res?.message || "").includes("Too Many Requests")) {
                                 // 限流不是签到成功：原来没区分，会把 429 也算成「签到成功」并 ++，
-                                // 汇总里看着全绿，实际一个都没签上。等一会儿再来一次
+                                // 汇总里看着全绿，实际一个都没签上。等一会儿再来一次。
+                                // 判断条件补上 httpStatus：mihoyoApi 现在会把 429/503 变成带
+                                // httpStatus 的对象返回，只认文案的话一旦服务端换了措辞就失效
                                 if (i < 1) {
                                     Bot.logger.mark(`[签到]${forum.name} 请求被限流，30 秒后重试`)
                                     await utils.sleepAsync(30000)
@@ -395,6 +397,19 @@ export default class user {
                                 }
                                 item.is_sign = false;
                                 signMsg = `${item.nickname}-${item.game_uid}：请求过于频繁，签到未成功，请稍后重试\n`
+                            } else if (!res || res.retcode !== 0) {
+                                // getData 请求失败时返回的是 false，或者返回了 retcode 非 0 的响应。
+                                // 原来这两种情况都落进下面的 else 当成功处理：计数 ++、
+                                // total_sign_day ++，文案里拼出「：undefined」。
+                                // 结果汇总看着全绿，实际一个号都没签上，比直接报错更难发现。
+                                if (i < 1) {
+                                    continue
+                                }
+                                if (this.allSign) {
+                                    this.allSign[forum.name].error++;
+                                }
+                                item.is_sign = false;
+                                signMsg = `${item.nickname}-${item.game_uid}：签到失败（${res?.message || "接口无响应"}）\n`
                             } else {
                                 if (this.allSign) {
                                     this.allSign[forum.name].sign++;
@@ -508,7 +523,24 @@ export default class user {
     async cloudSign() {
         await this.cloudSeach()
         let res = await this.getData("cloudReward")
+        // 同上：false 不能赋属性，先兜成一份可读的失败文案再往下走
+        if (!res || typeof res !== "object") {
+            return {
+                isOk: false,
+                message: "云原神奖励接口无响应，请稍后重试"
+            }
+        }
         Bot.logger.mark(`\n云原神签到用户:${this.e.user_id}:[接口返回]${res.message}\n`)
+        // 非 0 且没有 data：限流 / 网关异常。不在这里拦住的话会掉进下面「没有 list」的分支，
+        // 被当成「您今天的奖励已经领取了」——奖励其实没领到，统计里还会记成「今日已签」
+        if (res.retcode !== 0 && !res?.data) {
+            return {
+                isOk: false,
+                message: res.retcode == -100
+                    ? "云原神 token 已失效，请重新发送【云原神ck】绑定"
+                    : `云原神奖励接口异常（retcode:${res.retcode}${res.httpStatus ? ` HTTP ${res.httpStatus}` : ""}），请稍后重试`
+            }
+        }
         if (res?.data?.list?.length == 0 || !res?.data?.list) {
             res.message = `您今天的奖励已经领取了~`
         } else {
@@ -516,13 +548,17 @@ export default class user {
             for (let item of res?.data?.list) {
                 let reward_id = item.id;
                 let reward_msg = item.msg;
-                res = await this.getData("cloudGamer", {
+                // 单个奖励领取失败不该把整轮结果冲掉，更不该因为 false 赋属性而抛
+                let gamerRes = await this.getData("cloudGamer", {
                     reward_id
                 })
-                // let row=JSON.parse(reward_msg);
+                if (!gamerRes || typeof gamerRes !== "object") {
+                    sendMsg += `\n领取奖励失败,ID:${reward_id}`
+                    continue
+                }
                 sendMsg += `\n领取奖励,ID:${reward_id},Msg:${reward_msg}`
             }
-            res.message = sendMsg;
+            res = { ...res, isOk: true, message: sendMsg }
         }
         Bot.logger.mark(`\n云原神签到用户:${this.e.user_id}:${res.message}\n`)
         return res
@@ -530,9 +566,24 @@ export default class user {
 
     async cloudSeach() {
         let res = await this.getData("cloudGet")
+        // getData 请求失败返回的是 false。ESM 是严格模式，给布尔值赋属性会直接抛
+        // TypeError（Cannot create property 'message' on boolean 'false'），
+        // 调用方连 catch 都拿不到文案，整条「云原神查询」就这么断了。
+        if (!res || typeof res !== "object") {
+            return {
+                isOk: false,
+                message: "云原神接口无响应，请稍后重试"
+            }
+        }
         if (res?.retcode == -100) {
             res.message = "云原神token失效/防沉迷"
             res.isOk = false;
+        } else if (res?.retcode !== 0) {
+            // 限流/网关异常时 mihoyoApi 会返回带 retcode 的对象（不再是一律 false），
+            // 这里必须显式判失败：否则会落到下面的 else 被当成「查询成功」，
+            // message 停在原始报文上，用户看到一串英文，比之前提示「无响应」还费解
+            res.isOk = false;
+            res.message = res.message || "云原神接口异常，请稍后重试"
         } else {
             res.isOk = true;
             if (res?.data?.total_time) {
@@ -619,6 +670,21 @@ export default class user {
                     retcode: -10001
                 }
             }
+            // 限流 / 网关异常 / 其它错误码：没有 data 且不是验证码流程。
+            // 以前这类会一路落到下面的「按文案分类」，报文里只要带点内容就被当成
+            // 「签到成功」——统计全绿、实际一个都没签上。1034 要留给下面的验证码分支
+            if (res?.retcode !== 0 && res?.retcode !== 1034 && !res?.data) {
+                return {
+                    message: `${message}社区签到: 接口异常（retcode:${res?.retcode ?? "-"}${res?.httpStatus ? ` HTTP ${res.httpStatus}` : ""}），稍后重试\n`,
+                    retcode: -1
+                }
+            }
+            // 正常路径原来只返回 message、不返回 retcode，收尾统计用
+            // `retcode === 0` 判成功，于是「签到成功」全被记成失败。
+            // 这里必须把结果码带出去：0=本次签到完成，100=今天已经签过，
+            // 1034=验证码没过，-1=其它异常
+            const rawMsg = String(res?.message ?? "").trim()
+            let retcode = 0
             if (res?.retcode == 1034) {
                 challenge = await this.bbsGeetest()
                 if (challenge) {
@@ -628,22 +694,34 @@ export default class user {
                     res = await this.getData("bbsSign", forum, false)
                     if (res?.retcode == 1034) {
                         message += `社区签到: 验证码失败\n`;
+                        retcode = 1034
                     } else {
                         message += `社区签到: 验证码成功\n`;
                     }
                 } else {
                     message += `社区签到: 验证码失败\n`;
+                    retcode = 1034
                 }
             } else {
-                message += `社区签到: ${res?.message ?? "无响应"}\n`;
+                // 已签过的时候米游社回 retcode 0 但文案为空（同时跑签到的插件
+                // 抢先时会这样）。这种不是失败，单独记成「已签」，
+                // 否则日志里显示 [] 像出错、统计里又把它算成失败
+                if (!rawMsg) retcode = 100
+                message += `社区签到: ${rawMsg || "已签"}\n`;
             }
-            Bot.logger.mark(`${this.e.user_id}:${this.e.uid}:${forum.name} 社区签到结果: [${res?.message}]`);
+            Bot.logger.mark(`${this.e.user_id}:${this.e.uid}:${forum.name} 社区签到结果: [${rawMsg || (retcode === 100 ? "已签" : "验证码失败")}]`);
+            return {
+                message,
+                retcode
+            }
         } catch (ex) {
             Bot.logger.error(`出问题了：${ex}`);
-            message += `${this.e.user_id}获取米游币异常`;
-        }
-        return {
-            message
+            message += `${this.e.user_id}获取米游币异常\n`;
+            // 抛错一定是失败，不能落回默认的成功码
+            return {
+                message,
+                retcode: -1
+            }
         }
     }
 
@@ -657,21 +735,24 @@ export default class user {
         if (isV3) {
             if (!fs.existsSync(dir)) {
                 let NoteUser = (await import(`file://${_path}/plugins/genshin/model/mys/NoteUser.js`)).default
+                // 同一个 qq 下有多个米游社账号时要拆成多条，键必须唯一。
+                // 原来用 lodash.sample('abc...z', 4) 取 4 个随机字母当后缀，但
+                // sample 的第二个参数对字符串是无效的，只会返回 1 个字符，
+                // 于是后缀碰撞概率 1/26 —— 一旦撞上，后一个账号直接把前一个覆盖掉，
+                // 表现成「明明绑了 3 个号，签到只跑了 2 个」，而且随机、难复现。
+                // 改成按 qq 自增序号，绝对不重复。
+                const dupCount = new Map()
                 await NoteUser.forEach(async (user) => {
                     await user.eachMysUser(async (mys) => {
                         let { qq } = user
-                        let { ck, ltuid, device_id } = mys 
-                        if (Object.keys(userIdList).includes(qq+'')) {
-                            let seed_id = lodash.sample('abcdefghijklmnopqrstuvwxyz', 4).replace(/,/g, '')
-                            userIdList[qq + seed_id] = {
-                                qq, ck, device_id,
-                                ltuid,
-                            }
-                        } else {
-                            userIdList[qq] = {
-                                qq, ck, device_id,
-                                ltuid,
-                            }   
+                        let { ck, ltuid, device_id } = mys
+                        const n = (dupCount.get(String(qq)) || 0) + 1
+                        dupCount.set(String(qq), n)
+                        // 第一个账号沿用原键，后面的加 `#序号` 区分
+                        const key = n === 1 ? String(qq) : `${qq}#${n}`
+                        userIdList[key] = {
+                            qq, ck, device_id,
+                            ltuid,
                         }
                     })
                 })
@@ -707,7 +788,7 @@ export default class user {
                 await this.e.reply(tips)
                 if (this.e.msg.includes('force')) this.force = true
             } else {
-                await utils.relpyPrivate(await gsCfg.getMasterQQ(), tips)
+                await utils.relpyPrivate(await gsCfg.getMasterIds(), tips)
                 await utils.sleepAsync(lodash.random(1, 20) * 1000)
             }
             let _reply = e.reply
@@ -758,7 +839,10 @@ export default class user {
             for (let qq of userIdkeys) {
                 // 每处理完一个就减一，重复触发时能看到真实剩余数
                 mysTaskState.left = Math.max(0, mysTaskState.left - 1)
-                let user_id = qq.replace(/\s+(?:n$)?/gi, '');
+                // 这里的 qq 是 userIdList 的键，可能带 `#序号`（同 qq 多账号）
+                // 或历史遗留的空白后缀。真实的 user_id 优先取 value 里存的 qq，
+                // 否则直接拿键当 user_id 会把「12345#2」当成 QQ 号去查凭据，必然查不到
+                let user_id = String(userIdList[qq]?.qq || qq).replace(/\s+(?:n$)?/gi, '');
                 let ltuid=userIdList[qq]?.ltuid
                 let e = {
                     user_id,
@@ -801,13 +885,15 @@ export default class user {
             }
             msg = `米社签到任务完成\n` + this.allSign.sendReply()
             Bot.logger.mark(msg);
-            // 外部推送是旁路：pushMessage 内部全部 try/catch，不会抛，
-            // 也不用 await —— 不能让微信/钉钉的响应速度拖住签到锁的释放
-            void pushMessage("sign", "米游签到", msg)
+            // 外部推送是旁路：内部全部 try/catch，不会抛，也不用 await ——
+            // 不能让微信/钉钉的响应速度拖住签到锁的释放。
+            // 定时任务攒到三个都跑完再合成一条（省 Server酱 这类渠道的每日额度），
+            // 手动触发则立刻发，否则要等到明天才收到自己刚触发那一轮的结果
+            void queueSignPush("sign", msg, { immediate: !!mul })
             if (mul) {
                 _reply(msg)
             } else {
-                await utils.relpyPrivate(await gsCfg.getMasterQQ(), msg)
+                await utils.relpyPrivate(await gsCfg.getMasterIds(), msg)
             }
         } finally {
             // 必须放在 finally：中途抛错时也要释放锁，否则后续签到会被一直拦住。
@@ -821,11 +907,20 @@ export default class user {
         let mul = e;
         Bot.logger.mark(`云原神签到任务开始`);
         let files = fs.readdirSync(this.yunPath).filter(file => file.endsWith('.yaml'))
-        if (files.length == 0) return;
+        if (files.length == 0) {
+            // 没账号也要上报一次空结果：合并推送要等三个任务都到齐，
+            // 少了这条就只能等兜底定时器，汇总会被拖到几小时后
+            void queueSignPush("cloud", "", { immediate: !!mul })
+            return;
+        }
         let isCloudSignMsg = this.configSign.isCloudSignMsg
         let userIdList = (files.join(",").replace(/.yaml/g, "").split(","))
         if (cloudTask) {
-            e.reply(`云原神自动签到任务进行中，请勿重复触发指令`)
+            // 定时任务走的是 signTask("cloud") → cloudTask("")，e 是空串，
+            // 直接 e.reply(...) 会抛 TypeError（e.reply is not a function），
+            // 结果是「守卫自己崩了」，而不是安静地跳过这一轮。
+            // signTask / bbsTask 都用 e?.reply?.()，这里保持一致。
+            e?.reply?.(`云原神自动签到任务进行中，请勿重复触发指令`)
             return false
         }
         let tips = ['开始云原神签到任务']
@@ -840,7 +935,7 @@ export default class user {
         if (mul) {
             await this.e.reply(tips)
         } else {
-            await utils.relpyPrivate(await gsCfg.getMasterQQ(), tips)
+            await utils.relpyPrivate(await gsCfg.getMasterIds(), tips)
             await utils.sleepAsync(lodash.random(1, 20) * 1000)
         }
         cloudTask = true;
@@ -884,11 +979,11 @@ export default class user {
             msg += `\n签到成功：${stat.ok}\n今日已签：${stat.done}\n失败：${stat.fail}`
             if (stat.failList.length) msg += `\n失败账号：${stat.failList.join("、")}`
             Bot.logger.mark(msg);
-            void pushMessage("cloud", "云原神签到", msg)
+            void queueSignPush("cloud", msg, { immediate: !!mul })
             if (mul) {
                 _reply(msg)
             } else {
-                await utils.relpyPrivate(await gsCfg.getMasterQQ(), msg)
+                await utils.relpyPrivate(await gsCfg.getMasterIds(), msg)
             }
         } finally {
             // 必须放在 finally：中途抛错时也要释放锁，否则后续签到会被一直拦住
@@ -933,7 +1028,7 @@ export default class user {
             await this.e.reply(tips)
             if (this.e.msg.includes('force')) this.force = true
         } else {
-            await utils.relpyPrivate(await gsCfg.getMasterQQ(), tips)
+            await utils.relpyPrivate(await gsCfg.getMasterIds(), tips)
             await utils.sleepAsync(lodash.random(1, 20) * 1000)
         }
         bbsTask = true;
@@ -984,6 +1079,8 @@ export default class user {
                     this.e = e;
                     //await 代表同步 你可以尝试去除await以进行优化速度
                     let res = await this.getbbsSign(this.ForumData);
+                    // getbbsSign 现在正常路径也返回 retcode：0=本次签到完成，100=今天已签。
+                    // 之前 0 判定拿不到，10 个号哪怕签成了也全被判失败
                     if (res?.retcode === 0) stat.ok++
                     else if (res?.retcode === 100) stat.done++
                     else countFail(uuId)
@@ -1000,11 +1097,11 @@ export default class user {
             msg += `\n签到成功：${stat.ok}\n今日已签：${stat.done}\n失败：${stat.fail}`
             if (stat.failList.length) msg += `\n失败账号：${stat.failList.join("、")}`
             Bot.logger.mark(msg);
-            void pushMessage("bbs", "米游币签到", msg)
+            void queueSignPush("bbs", msg, { immediate: !!mul })
             if (mul) {
                 _reply?.(msg)
             } else {
-                await utils.relpyPrivate(await gsCfg.getMasterQQ(), msg)
+                await utils.relpyPrivate(await gsCfg.getMasterIds(), msg)
             }
         } finally {
             // 必须放在 finally：中途抛错时也要释放锁，否则后续签到会被一直拦住
@@ -1155,7 +1252,11 @@ export default class user {
         let loginTicket = map?.get("login_ticket");
         const loginUid = map?.get("login_uid") ? map?.get("login_uid") : map?.get("ltuid");
         if (isV3) {
-            loginTicket = gsCfg.getBingCookie(e.user_id).login_ticket
+            // V3 下 data/MysCookie/*.yaml 已不再生成，getBingCookie 恒返回 {}。
+            // 原来无条件覆盖，等于把上面从 cookie 里解析出来的 login_ticket 直接抹成
+            // undefined，bbsStoken 必然失败。改成「文件里真有值才覆盖」。
+            const fromFile = gsCfg.getBingCookie(e.user_id)
+            if (fromFile?.login_ticket) loginTicket = fromFile.login_ticket
         }
         let mhyapi = new miHoYoApi(this.e);
         let res = await mhyapi.getData("bbsStoken", {

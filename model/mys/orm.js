@@ -74,4 +74,43 @@ export async function hasMysUser(ltuid) {
   }
 }
 
-export default { getOrm, readLtuids, hasMysUser }
+/**
+ * 读某个 qq 名下全部米游社账号的凭据（Users.ltuids → MysUsers）
+ *
+ * 返回顺序与 Users.ltuids 里记录的顺序一致，调用方可以按「主号在前」来取。
+ * uids 是 `{"gs":["..."],"sr":["..."],"zzz":["..."]}` 形式的 JSON，
+ * 解析失败按空对象处理，不让一条脏数据把整批账号带崩。
+ *
+ * @param {string|number} qq
+ * @returns {Promise<Array<{ltuid:string, ck:string, uids:object}>>}
+ */
+export async function readMysUsers(qq) {
+  try {
+    const ltuids = await readLtuids(qq)
+    if (!ltuids.length) return []
+    const { QueryTypes } = await import("sequelize")
+    const sq = await getOrm()
+    const rows = await sq.query(
+      `SELECT ltuid, ck, uids FROM MysUsers WHERE ltuid IN (${ltuids.map(() => "?").join(",")})`,
+      { replacements: ltuids, type: QueryTypes.SELECT }
+    )
+    const map = new Map(rows.map(r => [ String(r.ltuid), r ]))
+    // 按 ltuids 的顺序输出，顺带过滤掉数据库里已经没了的
+    return ltuids
+      .map(ltuid => map.get(ltuid))
+      .filter(Boolean)
+      .map(r => {
+        let uids = {}
+        try {
+          uids = JSON.parse(r.uids || "{}") || {}
+        } catch {
+          uids = {}
+        }
+        return { ltuid: String(r.ltuid), ck: String(r.ck || ""), uids }
+      })
+  } catch {
+    return []
+  }
+}
+
+export default { getOrm, readLtuids, hasMysUser, readMysUsers }

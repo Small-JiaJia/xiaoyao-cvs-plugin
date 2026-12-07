@@ -201,25 +201,31 @@ function roleErrorText(retcode) {
  * v3 的绑定关系在 Users.ltuids（逗号分隔），凭据在 MysUsers.ck。
  * 有任何一步对不上就返回空，由调用方提示用户重新扫码。
  */
-async function getCookieFromDb(qq) {
+export async function getCookieFromDb(qq) {
   try {
     const { QueryTypes } = await import("sequelize")
     const sq = await getOrm()
 
-    // Users.ltuids 是逗号分隔的米游社账号列表，取第一个有值的
+    // Users.ltuids 是逗号分隔的米游社账号列表。
+    // 原来只取第一个：主号凭据过期时整单直接判「不可用」，哪怕同一个 qq
+    // 名下还绑着能用的第二个号。这里按顺序遍历，取第一个 cookie_token 有效的。
     const users = await sq.query(
       "SELECT ltuids FROM Users WHERE id = ? LIMIT 1",
       { replacements: [ qq ], type: QueryTypes.SELECT }
     )
-    const ltuid = String(users?.[0]?.ltuids || "").split(/[,，\s]+/).filter(Boolean)[0]
-    if (!ltuid) return ""
+    const ltuids = String(users?.[0]?.ltuids || "").split(/[,，\s]+/).filter(Boolean)
+    if (!ltuids.length) return ""
 
-    const mys = await sq.query(
-      "SELECT ck FROM MysUsers WHERE ltuid = ? LIMIT 1",
-      { replacements: [ ltuid ], type: QueryTypes.SELECT }
+    const rows = await sq.query(
+      `SELECT ltuid, ck FROM MysUsers WHERE ltuid IN (${ltuids.map(() => "?").join(",")})`,
+      { replacements: ltuids, type: QueryTypes.SELECT }
     )
-    const ck = String(mys?.[0]?.ck || "")
-    return /cookie_token(?:_v2)?=/.test(ck) ? ck : ""
+    const ckMap = new Map(rows.map(r => [ String(r.ltuid), String(r.ck || "") ]))
+    for (const ltuid of ltuids) {
+      const ck = ckMap.get(ltuid)
+      if (/cookie_token(?:_v2)?=/.test(ck || "")) return ck
+    }
+    return ""
   } catch (err) {
     Bot.logger.warn(`[兑换码] 直查凭据失败：${err.message}`)
     return ""
@@ -418,6 +424,18 @@ export async function redeemCodeCmd(e) {
 /* ---------------- 兑换执行 ---------------- */
 
 /**
+ * 从 ck 里取米游社账号 id（ltuid / account_id）
+ *
+ * 节流必须按「账号」算，不能按角色：接口的冷却挂在账号上，
+ * 一个账号下挂着原神+星铁+绝区零多个角色时，角色粒度等于没节流，
+ * 后两个角色连着打同一批码照样 -2016。
+ */
+function cookieAccountId(cookie) {
+  const m = String(cookie || "").match(/(?:^|;\s*)(?:ltuid|account_id|ltmid)(?:_v2)?=([^;]+)/)
+  return m ? m[1].trim() : ""
+}
+
+/**
  * 批量兑换
  *
  * 同一账号连续请求要留间隔，否则接口会返 -2016（冷却中）。
@@ -427,6 +445,9 @@ export async function redeemCodeCmd(e) {
 async function exchangeAll({ e, game, cookie, codes, subscription = null, batch = false, stats = null }) {
   const g = REDEEM_GAMES[game]
   const lines = []
+
+  // 账号级节流键：优先用 ck 里的 ltuid，取不到才退化成角色 id
+  const accId = cookieAccountId(cookie)
 
   const { retcode, roles } = await getRoles(game, cookie)
   if (retcode !== 0) {
@@ -439,18 +460,20 @@ async function exchangeAll({ e, game, cookie, codes, subscription = null, batch 
   }
 
   for (const role of roles) {
-    const ltuid = role.game_uid
+    // 这是「游戏内角色 id」，不是米游社账号 id。原来这个变量叫 ltuid，
+    // 读代码的人会以为它就是账号，节流键写成角色粒度也是这么来的
+    const gameUid = role.game_uid
     for (const code of codes) {
       // 自动任务可能在半路被关闭，每一轮都重新确认
       if (subscription && !readSubs()[subscription.key]) return lines
 
-      const stateKey = `xiaoyao:redeem:${game}:${ltuid}:${code}`
+      const stateKey = `xiaoyao:redeem:${game}:${gameUid}:${code}`
       // 一键模式：这个码已经在这个角色上兑成功过就跳过。
       // 否则每收到一批新码就整体重跑，老码会全部回一句「已被使用」，既费请求也看不清结果
-      const okKey = `xiaoyao:redeem:ok:${game}:${ltuid}:${code}`
+      const okKey = `xiaoyao:redeem:ok:${game}:${gameUid}:${code}`
       if (batch && await redis.get(okKey)) {
         if (stats) stats.skip++
-        lines.push(`${role.nickname || ltuid}（${ltuid}）· ${code}：之前已兑换过，跳过`)
+        lines.push(`${role.nickname || gameUid}（${gameUid}）· ${code}：之前已兑换过，跳过`)
         continue
       }
       let tried = 0
@@ -463,9 +486,11 @@ async function exchangeAll({ e, game, cookie, codes, subscription = null, batch 
         tried = Number(state.attempts) || 0
       }
 
-      // 节流：跨指令、跨任务共享。接口对同一账号有冷却，低于 6 秒容易返 -2016
+      // 节流：跨指令、跨任务共享。接口对同一账号有冷却，低于 6 秒容易返 -2016。
+      // 键用账号 id（accId）而不是角色 id：冷却挂在账号上，同一账号下的原神/星铁/绝区零
+      // 角色共用一个冷却，按角色分键等于每个角色各给一份额度，多角色账号必然 -2016
       const gap = Math.max(6000, Number(cfgDelay()) || 6500)
-      const nextKey = `xiaoyao:redeem:next:${game}:${ltuid}`
+      const nextKey = `xiaoyao:redeem:next:${game}:${accId || gameUid}`
       const wait = Math.min(gap, Math.max(0, Number(await redis.get(nextKey) || 0) - Date.now()))
       if (wait) await sleep(wait)
 
@@ -473,7 +498,7 @@ async function exchangeAll({ e, game, cookie, codes, subscription = null, batch 
       try {
         result = await redeemCode(game, role, cookie, code)
       } catch (err) {
-        Bot.logger.warn(`[兑换码] ${game}/${ltuid}/${code} 请求失败：${err.message}`)
+        Bot.logger.warn(`[兑换码] ${game}/${gameUid}/${code} 请求失败：${err.message}`)
         result = { retcode: null, msg: "兑换失败，请稍后再试", stop: false }
       }
       await redis.set(nextKey, String(Date.now() + gap), { EX: 60 })
@@ -501,9 +526,9 @@ async function exchangeAll({ e, game, cookie, codes, subscription = null, batch 
       const quiet = !!subscription && !result.stop &&
         !isTerminal(result.retcode) && tried + 1 < MAX_ATTEMPTS
       if (quiet) {
-        Bot.logger.mark(`[兑换码] ${game}/${ltuid}/${code} 暂时失败（${result.retcode}），稍后重试`)
+        Bot.logger.mark(`[兑换码] ${game}/${gameUid}/${code} 暂时失败（${result.retcode}），稍后重试`)
       } else {
-        lines.push(`${role.nickname || ltuid}（${ltuid}）· ${code}：${result.msg}`)
+        lines.push(`${role.nickname || gameUid}（${gameUid}）· ${code}：${result.msg}`)
       }
       // 凭据失效或频率异常，这个账号剩下的码不用再试
       if (result.stop) break
