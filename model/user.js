@@ -79,6 +79,49 @@ function secondsToDayEnd() {
 }
 
 /**
+ * 云原神当日已确认标记
+ *
+ * 只存 redis，到期自动消失。刻意不写 data/yunToken 里的凭据文件 ——
+ * 那份 yaml 只放登录态，签到状态混进去会让凭据文件被改写，
+ * 一旦写坏就连 token 都没了。redis 丢标记的代价只是当天多重查一次。
+ *
+ * 日期按游戏日算：云原神和游戏内日常一样在凌晨 4 点重置，不是自然日 0 点。
+ * 用自然日的话，凌晨 3 点签完、4 点后再签会被误判成「今日已签」。
+ */
+const yunSignKey = (userId) => `xiaoyao:yun:sign:day:${userId}`
+
+/** 当前所属游戏日：减去 4 小时后取日期 */
+function yunGameDay() {
+    return moment().subtract(4, "hours").format("YYYY-MM-DD")
+}
+
+/** 距离下一个凌晨 4 点还有多少秒，用作标记有效期 */
+function secondsToYunReset() {
+    const now = moment()
+    let next = moment().startOf('day').add(4, 'hours')
+    if (!next.isAfter(now)) next = next.add(1, 'day')
+    return next.diff(now, "seconds")
+}
+
+async function readYunSignMark(userId) {
+    try {
+        return String(await redis.get(yunSignKey(userId)) || "")
+    } catch {
+        // 没有 redis 或读取异常：当作没签过，退回每次都查
+        return ""
+    }
+}
+
+async function writeYunSignMark(userId, date) {
+    try {
+        // 刚好卡在 3:59 时剩余秒数可能很小，setEx 不接受 0
+        await redis.setEx(yunSignKey(userId), Math.max(60, secondsToYunReset()), date)
+    } catch {
+        // 标记写不进去不影响本轮结论，只是下次会再查一遍
+    }
+}
+
+/**
  * 取「第 day 天」的签到奖励文案
  *
  * 月度奖励表整月不变，缓存到月底即可。已签的账号因此可以完全不发请求：
@@ -133,6 +176,57 @@ export function flattenStokenAccounts(stoken) {
         }
     }
     return accounts
+}
+
+/**
+ * 按米游社通行证 id 去重每日签到名单
+ *
+ * 同一个米游社账号可能被两个身份各绑一份：换到官方机器人之前留在真 QQ 号下的那份，
+ * 和后来扫码存在 openid 名下的那份。两边 ltuid 相同，不去重就是同一批角色一轮签两遍：
+ * 第一遍签到成功，第二遍全部读到「今日已签到」，把「已签」统计灌成假数字，
+ * 耗时也翻倍（12-08 那轮 16 个用户里有 4 个就是这种情况）。
+ *
+ * 拿不到 ltuid 的条目原样保留 —— 旧版 NoteCookie 路径没有这个字段，不能凭 qq 猜。
+ * 两个身份各自的指令都不受影响，只是签到不再重复跑。
+ *
+ * 保留哪一份不看身份类型（真 QQ 号 / openid 都可能只有一份，也都能单独用），
+ * 而是看凭据完整度：有 ck 的优先，其次有 stoken 的（能自动换 ck 自愈）。
+ * 只按「先出现的那份」留会有风险——先注册的老数据 ck 可能早就空了，
+ * 而后扫码写的那份是好的，留错就会让这个账号当天直接签不成。
+ *
+ * @param {object} userIdList 签到名单
+ * @param {string[]} keys 名单的键
+ * @returns {{keys: string[], skipped: number}} 去重后的键 + 被跳过的条数
+ */
+export function dedupeSignUsers(userIdList, keys) {
+    const credScore = (key) => {
+        const item = userIdList?.[key] || {}
+        return (String(item.ck || "").trim() ? 2 : 0) + (String(item.stoken || "").trim() ? 1 : 0)
+    }
+    const best = new Map()
+    let skipped = 0
+    for (const key of keys || []) {
+        const ltuid = String(userIdList?.[key]?.ltuid || "")
+        if (!ltuid) continue
+        const prev = best.get(ltuid)
+        if (prev === undefined) {
+            best.set(ltuid, key)
+            continue
+        }
+        skipped++
+        if (credScore(key) > credScore(prev)) best.set(ltuid, key)
+    }
+    const chosen = new Set(best.values())
+    const kept = []
+    for (const key of keys || []) {
+        const ltuid = String(userIdList?.[key]?.ltuid || "")
+        if (!ltuid) {
+            kept.push(key)
+            continue
+        }
+        if (chosen.has(key)) kept.push(key)
+    }
+    return { keys: kept, skipped }
 }
 
 /** 配置文件 */
@@ -520,13 +614,49 @@ export default class user {
         return this.configSign.cloudDoc || "教程文档暂未配置，可查看插件 README 或联系主人补充~"
     }
 
+    /**
+     * 云原神签到
+     *
+     * 云原神没有单独的「领取奖励」接口：当天首次登录时服务端把奖励发下来，
+     * 同时生成一条弹窗通知，插件能做的只是确认（ack）这条通知。
+     * 所以流程固定为「登录触发 → 等通知落库 → 查一次 → 确认」，不做轮询：
+     * 通知实测约 1 秒生成，等 3 秒足够；反复查询既多发请求，也改变不了结论
+     * （真的已领的账号永远查不到通知）。
+     *
+     * 当天幂等靠 redis 的当日标记，到期自动清掉：当天已经确认过就直接返回，
+     * 手动重复触发、定时任务重入都不会再打接口。凭据文件 data/yunToken 只读不写。
+     *
+     * @returns {{isOk:boolean, status:"ok"|"done"|"fail", message:string}}
+     */
     async cloudSign() {
-        await this.cloudSeach()
+        const today = yunGameDay()
+        // 当天已确认过：直接给结论，不再打接口
+        if (await readYunSignMark(this.e.user_id) === today) {
+            return { isOk: true, status: "done", message: `今日已签（${today}）` }
+        }
+        // 当天首次登录：服务端会在这一步发放当日奖励。
+        // 登录本身失败（token 失效、限流、网关异常）必须马上收手：
+        // 继续查奖励时接口若恰好回「空列表」，会被判成今日已签并记上标记，
+        // 这个账号当天就再也不会重试了。原版没有当日标记，所以能靠次日重来兜底。
+        const login = await this.cloudSeach()
+        if (login?.isOk === false) {
+            const tip = String(login.message || "")
+            return {
+                isOk: false,
+                status: "fail",
+                message: /token|失效|防沉迷/.test(tip)
+                    ? "云原神 token 已失效，请重新发送【云原神ck】绑定"
+                    : (tip || "云原神登录失败，请稍后重试")
+            }
+        }
+        // 通知是登录后异步写的（实测约 1 秒），固定等一次再查
+        await utils.sleepAsync(3000)
         let res = await this.getData("cloudReward")
         // 同上：false 不能赋属性，先兜成一份可读的失败文案再往下走
         if (!res || typeof res !== "object") {
             return {
                 isOk: false,
+                status: "fail",
                 message: "云原神奖励接口无响应，请稍后重试"
             }
         }
@@ -536,32 +666,38 @@ export default class user {
         if (res.retcode !== 0 && !res?.data) {
             return {
                 isOk: false,
+                status: "fail",
                 message: res.retcode == -100
                     ? "云原神 token 已失效，请重新发送【云原神ck】绑定"
                     : `云原神奖励接口异常（retcode:${res.retcode}${res.httpStatus ? ` HTTP ${res.httpStatus}` : ""}），请稍后重试`
             }
         }
-        if (res?.data?.list?.length == 0 || !res?.data?.list) {
-            res.message = `您今天的奖励已经领取了~`
-        } else {
-            let sendMsg = ``
-            for (let item of res?.data?.list) {
-                let reward_id = item.id;
-                let reward_msg = item.msg;
-                // 单个奖励领取失败不该把整轮结果冲掉，更不该因为 false 赋属性而抛
-                let gamerRes = await this.getData("cloudGamer", {
-                    reward_id
-                })
-                if (!gamerRes || typeof gamerRes !== "object") {
-                    sendMsg += `\n领取奖励失败,ID:${reward_id}`
-                    continue
-                }
-                sendMsg += `\n领取奖励,ID:${reward_id},Msg:${reward_msg}`
-            }
-            res = { ...res, isOk: true, message: sendMsg }
+        const list = res?.data?.list || []
+        if (!list.length) {
+            // 今天没有待确认的弹窗：奖励已经被 App 领过，或服务端这次不再生成。
+            // 记上当日标记，当天后续再触发就直接返回，不再打接口。
+            await writeYunSignMark(this.e.user_id, today)
+            Bot.logger.mark(`\n云原神今日无待确认通知，按今日已签处理\n`)
+            return { isOk: true, status: "done", message: "您今天的奖励已经领取了~" }
         }
-        Bot.logger.mark(`\n云原神签到用户:${this.e.user_id}:${res.message}\n`)
-        return res
+        let sendMsg = ""
+        let okCount = 0
+        for (const item of list) {
+            // ack 必须看 retcode：0 才算确认成功，否则这条奖励没领到
+            const gamerRes = await this.getData("cloudGamer", { reward_id: item.id })
+            if (!gamerRes || typeof gamerRes !== "object" || (gamerRes.retcode !== undefined && gamerRes.retcode !== 0)) {
+                sendMsg += `\n领取奖励失败,ID:${item.id}`
+                continue
+            }
+            okCount++
+            sendMsg += `\n领取奖励,ID:${item.id},Msg:${item.msg}`
+        }
+        Bot.logger.mark(`\n云原神签到用户:${this.e.user_id}:${sendMsg || "（空）"}\n`)
+        if (okCount > 0) {
+            await writeYunSignMark(this.e.user_id, today)
+            return { isOk: true, status: "ok", message: sendMsg.trim() }
+        }
+        return { isOk: false, status: "fail", message: sendMsg.trim() || "云原神奖励领取失败，请稍后重试" }
     }
 
     async cloudSeach() {
@@ -773,8 +909,19 @@ export default class user {
         mysTask = true;
         try {
             let userIdkeys = Object.keys(userIdList);
+            // 同一米游社账号被两个身份各绑一份（真 QQ 号 + QQBot openid）时 ltuid 相同，
+            // 不去重就是同一批角色一轮签两遍：第一遍成功，第二遍全成「今日已签到」，
+            // 「已签」数直接翻倍，耗时也多一倍
+            const dedupe = dedupeSignUsers(userIdList, userIdkeys)
+            if (dedupe.skipped) {
+                Bot.logger.mark(`[签到] 同一通行证重复绑定 ${dedupe.skipped} 个，本次每个账号只签一次`)
+            }
+            userIdkeys = dedupe.keys
             let tips = ['开始米社签到任务']
-            let time = userIdkeys.length * 25 + 5 + (userIdkeys.length / 3 * 60)
+            // 实测 12-07（19 人）69 秒/人、12-08（16 人）84 秒/人：每个版块固定要等 3 秒
+            // （7 个版块就 21 秒），再叠加逐角色的签到请求。原来按 45 秒/人 估，
+            // 16 人的任务比预告晚了 10 分钟。定时任务开始前还会随机等 1~20 秒。
+            let time = userIdkeys.length * 90 + 5 + (mul ? 0 : 10)
             let finishTime = moment().add(time, 's').format('MM-DD HH:mm:ss')
             tips.push(`\n签到用户：${userIdkeys.length}个`)
             tips.push(`\n预计需要：${this.countTime(time)}`)
@@ -924,7 +1071,10 @@ export default class user {
             return false
         }
         let tips = ['开始云原神签到任务']
-        let time = userIdList.length * 3.5 + 5
+        // 实测 1 个账号 31 秒：签到请求不到 1 秒，每账号固定等 3 秒（通知落库）
+        // 加收尾 10 秒，再加开始前的 1~20 秒随机等待。旧公式按 3.5 秒/账号，
+        // 永远显示「8 秒完成」。
+        let time = userIdList.length * 13 + 5 + (mul ? 0 : 15)
         let finishTime = moment().add(time, 's').format('MM-DD HH:mm:ss')
         tips.push(`\n签到用户：${userIdList.length}个`)
         tips.push(`\n预计需要：${this.countTime(time)}`)
@@ -941,8 +1091,7 @@ export default class user {
         cloudTask = true;
         try {
             let _reply = e.reply
-            // 云原神没有 retcode，只能按接口文案分类：
-            // 领到奖励 = 成功，今天已领过 = 已签，其余（token 失效/防沉迷）都算失败
+            // cloudSign 返回结构化 status：ok=本轮确认到奖励、done=今天已经领过、fail=其余
             let stat = { ok: 0, done: 0, fail: 0, failList: [] }
             for (let qq of userIdList) {
                 let user_id = qq;
@@ -957,17 +1106,19 @@ export default class user {
                     if (!isCloudSignMsg || mul) {
                         return;
                     }
-                    if (msg.includes("领取奖励")) {
+                    // 只有本轮真的确认到奖励（status=ok）才发「自动签到成功」，
+                    // 当天已签、失败都不该再推一条
+                    if (e.signStatus === "ok") {
                         utils.relpyPrivate(qq, msg + "\n云原神自动签到成功");
                     }
                 };
                 this.e = e
                 await this.getyunToken(e)
                 let res = await this.cloudSign();
+                e.signStatus = res.status
                 this.e.reply(res.message)
-                const line = String(res?.message || "")
-                if (line.includes("领取奖励")) stat.ok++
-                else if (line.includes("已经领取")) stat.done++
+                if (res.status === "ok") stat.ok++
+                else if (res.status === "done") stat.done++
                 else {
                     stat.fail++
                     if (stat.failList.length < 10) stat.failList.push(String(user_id))
