@@ -57,6 +57,32 @@ function failKind(retcode) {
     return 'unknown'
 }
 
+/**
+ * 把云原神下发的限制信息拼成人话
+ *
+ * 字段来自接口返回的 `forbidden_info`：`{ title, reason, endTime, displayReason }`
+ * - endTime 为 0 表示没有解封时间（多半是永久限制），不能显示成 1970 年
+ * - 时间戳历史上是秒级，这里兼容毫秒，避免哪天换了单位直接把日期算飞
+ * @param {object} info forbidden_info
+ * @returns {string}
+ */
+function formatForbidden(info) {
+    const title = String(info?.title || "").trim()
+    const reason = String(info?.reason || "").trim()
+    const end = Number(info?.endTime) || 0
+    let until = "未给出，请以官方通知为准"
+    if (end > 0) {
+        const ms = end > 1e12 ? end : end * 1000
+        const at = moment(ms)
+        if (at.isValid() && at.year() > 2000) until = at.format("YYYY-MM-DD HH:mm")
+    }
+    let msg = "云原神账号当前被限制使用（不是 token 失效，无需重新绑定）"
+    const why = [title, reason].filter(Boolean).join("：")
+    if (why) msg += `\n原因：${why}`
+    msg += `\n解除时间：${until}`
+    return msg
+}
+
 /** 单轮签到最多清几个失效账号：宁可慢几轮，也不要一次把绑定删空 */
 const CLEAN_LIMIT = 3
 
@@ -610,7 +636,8 @@ export default class user {
         if (!type.includes("云")) {
             return "绑定米游社直接发送【#扫码绑定】即可，扫码后自动写入，不用手动抓 cookie~\n换号也是同一条指令，扫完覆盖旧账号"
         }
-        // cloudDoc 原作者提供的那篇已失效，配置里留空时给一句提示，别把 undefined 发出去
+        // 教程地址走配置 cloudDoc：默认值是一篇云原神 Token 抓取教程（腾讯文档，
+        // 实测仍可打开，标题与内容对得上）。留空时才给提示，别把 undefined 发出去
         return this.configSign.cloudDoc || "教程文档暂未配置，可查看插件 README 或联系主人补充~"
     }
 
@@ -640,13 +667,23 @@ export default class user {
         // 这个账号当天就再也不会重试了。原版没有当日标记，所以能靠次日重来兜底。
         const login = await this.cloudSeach()
         if (login?.isOk === false) {
-            const tip = String(login.message || "")
+            // 失效与受限必须分开：前者要用户重新绑，后者重绑也没用
             return {
                 isOk: false,
                 status: "fail",
-                message: /token|失效|防沉迷/.test(tip)
-                    ? "云原神 token 已失效，请重新发送【云原神ck】绑定"
-                    : (tip || "云原神登录失败，请稍后重试")
+                message: login.cookieDead
+                    ? "云原神 token 已失效，请重新抓包绑定（发【#云原神绑定】可看教程）"
+                    : (login.message || "云原神登录失败，请稍后重试")
+            }
+        }
+        // 会话是好的，但账号被限制：不再往下查通知。
+        // 受限期间服务端不会生成弹窗，继续走「没有通知」分支会被记成「今日已签」，
+        // 反而让封禁结束那天领不到；直接失败、不写当日标记，解封当天就能补上
+        if (login?.isForbidden) {
+            return {
+                isOk: false,
+                status: "fail",
+                message: formatForbidden(login.forbidden)
             }
         }
         // 通知是登录后异步写的（实测约 1 秒），固定等一次再查
@@ -667,9 +704,11 @@ export default class user {
             return {
                 isOk: false,
                 status: "fail",
-                message: res.retcode == -100
-                    ? "云原神 token 已失效，请重新发送【云原神ck】绑定"
-                    : `云原神奖励接口异常（retcode:${res.retcode}${res.httpStatus ? ` HTTP ${res.httpStatus}` : ""}），请稍后重试`
+                message: res.timeout
+                    ? "云原神奖励接口超时，请稍后重试"
+                    : res.retcode == -100
+                        ? "云原神 token 已失效，请重新抓包绑定（发【#云原神绑定】可看教程）"
+                        : `云原神奖励接口异常（retcode:${res.retcode}${res.httpStatus ? ` HTTP ${res.httpStatus}` : ""}），请稍后重试`
             }
         }
         const list = res?.data?.list || []
@@ -683,14 +722,18 @@ export default class user {
         let sendMsg = ""
         let okCount = 0
         for (const item of list) {
+            // id 是 19 位雪花号，服务端在 JSON 里以字符串下发（APK 侧按 long 解析）。
+            // 这里必须显式转成字符串再发：一旦被当成数字，超出 2^53 会静默丢精度，
+            // ack 的 id 与真实通知对不上，表现是「每条都领取失败」而日志里的 ID 看着正常。
+            const rewardId = String(item.id)
             // ack 必须看 retcode：0 才算确认成功，否则这条奖励没领到
-            const gamerRes = await this.getData("cloudGamer", { reward_id: item.id })
+            const gamerRes = await this.getData("cloudGamer", { reward_id: rewardId })
             if (!gamerRes || typeof gamerRes !== "object" || (gamerRes.retcode !== undefined && gamerRes.retcode !== 0)) {
-                sendMsg += `\n领取奖励失败,ID:${item.id}`
+                sendMsg += `\n领取奖励失败,ID:${rewardId}`
                 continue
             }
             okCount++
-            sendMsg += `\n领取奖励,ID:${item.id},Msg:${item.msg}`
+            sendMsg += `\n领取奖励,ID:${rewardId},Msg:${item.msg}`
         }
         Bot.logger.mark(`\n云原神签到用户:${this.e.user_id}:${sendMsg || "（空）"}\n`)
         if (okCount > 0) {
@@ -698,6 +741,27 @@ export default class user {
             return { isOk: true, status: "ok", message: sendMsg.trim() }
         }
         return { isOk: false, status: "fail", message: sendMsg.trim() || "云原神奖励领取失败，请稍后重试" }
+    }
+
+    /**
+     * 查询云原神账号是否被限制使用（封禁 / 防沉迷）
+     *
+     * 返回三种结果，调用方必须分开处理：
+     * - `{ forbidden: false }` 明确没被限制
+     * - `{ forbidden: true, ... }` 明确被限制
+     * - `null` 查不到（网络异常、接口改版、token 失效）
+     *
+     * 第三档不能当成「没被封」：token 失效时这个接口同样回 -100，
+     * 把它当正常会把「登录失效」误报成「一切正常」。
+     * @returns {Promise<{forbidden:boolean, info?:object}|null>}
+     */
+    async cloudForbidden() {
+        const res = await this.getData("cloudForbidden")
+        if (!res || typeof res !== "object" || res.retcode !== 0) return null
+        const data = res.data
+        if (!data || typeof data !== "object") return null
+        if (data.is_forbidden !== true) return { forbidden: false }
+        return { forbidden: true, info: data.forbidden_info || {} }
     }
 
     async cloudSeach() {
@@ -712,7 +776,10 @@ export default class user {
             }
         }
         if (res?.retcode == -100) {
-            res.message = "云原神token失效/防沉迷"
+            // -100 只有一个含义：会话没了。以前这里写成「token失效/防沉迷」，
+            // 两种完全不同的情况被合并，用户只能靠猜该重新绑定还是该等封禁结束
+            res.cookieDead = true
+            res.message = "云原神 token 已失效，请重新抓包绑定（发【#云原神绑定】可看教程）"
             res.isOk = false;
         } else if (res?.retcode !== 0) {
             // 限流/网关异常时 mihoyoApi 会返回带 retcode 的对象（不再是一律 false），
@@ -725,6 +792,14 @@ export default class user {
             if (res?.data?.total_time) {
                 res.message =
                     `米云币:${res?.data?.coin?.coin_num},免费时长:${res?.data?.free_time?.free_time}分钟,总时长:${res?.data?.total_time}分钟`;
+            }
+            // 会话正常才有资格问「是不是被封了」：被封与失效是两种互斥的原因，
+            // 只有这个顺序能分开，反过来（先问封禁）永远问不出结果
+            const forbid = await this.cloudForbidden()
+            if (forbid?.forbidden) {
+                res.isForbidden = true
+                res.forbidden = forbid.info
+                res.message = `${res.message || ""}\n${formatForbidden(forbid.info)}`.trim()
             }
         }
         return res;

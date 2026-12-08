@@ -19,6 +19,43 @@ const yamlDataUrl = `${_path}/plugins/xiaoyao-cvs-plugin/data/yaml`;
 // 设备信息按米游社账号（ltuid）落盘，见 device.js
 const deviceStore = new DeviceStore(`${_path}/plugins/xiaoyao-cvs-plugin/data/device`);
 let HttpsProxyAgent = ''
+/**
+ * 单次接口请求的超时（毫秒）
+ *
+ * node-fetch 从 v3 起移除了 `timeout` 选项（v2 才有），本仓库装的是 v3.3.2，
+ * 所以原来那个 `timeout: 10000` 一直被静默忽略 —— 实测对一个永不响应的服务，
+ * 6 秒外部兜底触发时请求还挂着。超时只能靠 AbortSignal 实现。
+ */
+const API_TIMEOUT_MS = 15000
+
+/**
+ * 判断异常是不是「被 AbortSignal 中断」
+ *
+ * 原生 fetch 在 signal.timeout 触发时给 name=TimeoutError，
+ * node-fetch v3 走的是 name=AbortError、message="The operation was aborted."，
+ * 两个都要认，否则超时会被当成普通网络错误、只留一行看不出原因的日志。
+ */
+function isAbortError(err) {
+    const name = String(err?.name || "")
+    if (name === "TimeoutError" || name === "AbortError") return true
+    if (String(err?.code || "") === "ABORT_ERR") return true
+    return /the operation was aborted|aborted due to timeout/i.test(String(err?.message || ""))
+}
+
+/**
+ * 造一个超时用的 signal
+ *
+ * AbortSignal.timeout 是 Node 17.3 才有的，旧运行时上直接调用会抛 TypeError ——
+ * 那会让所有接口一起失效，比没有超时还糟。这里降级成手写 AbortController。
+ */
+function timeoutSignal(ms) {
+    if (typeof AbortSignal?.timeout === "function") return AbortSignal.timeout(ms)
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), ms)
+    // 请求先结束时别把定时器留到进程退出
+    if (typeof timer?.unref === "function") timer.unref()
+    return ctrl.signal
+}
 // 米游社的版块
 
 export default class miHoYoApi {
@@ -115,7 +152,13 @@ export default class miHoYoApi {
 		let param = {
 			headers,
 			agent: await this.getAgent(),
-			timeout: 10000
+			// 原生 fetch 不认 `timeout` 这个 node-fetch 时代的选项，传了会被静默忽略。
+			// 实测：对一个只收请求不响应的服务发请求，带 timeout:10000 也会一直挂着，
+			// 只能用 AbortSignal 真正中断。
+			// 这条不是理论风险：云原神签到一旦卡在某个不响应的接口上，
+			// cloudSign 永不返回，cloudTask 的 finally 也走不到，锁会一直占着，
+			// 当天后续所有云原神签到都被挡在「任务进行中」之外，只能重启才能恢复。
+			signal: timeoutSignal(API_TIMEOUT_MS)
 		}
 
 		if (body) {
@@ -133,6 +176,18 @@ export default class miHoYoApi {
 		try {
 			response = await fetch(url, param)
 		} catch (error) {
+			// 超时要和普通网络错误分开：超时通常是接口侧慢或不可达，
+			// 上层能给一句人话；而 false 没有 message，上层只能显示「接口无响应」，
+			// 分不清是超时、DNS 挂了还是被重置
+			if (isAbortError(error)) {
+				Bot.logger.error(`[接口][${type}] 请求超时（${API_TIMEOUT_MS / 1000}s 未响应）`)
+				return {
+					retcode: -1000,
+					message: "接口请求超时，请稍后重试",
+					timeout: true,
+					api: type
+				}
+			}
 			logger.error(error.toString())
 			return false
 		}
@@ -275,6 +330,19 @@ export default class miHoYoApi {
 			},
 			cloudLogin: {
 				url: `${mys.cloud_api}/hk4e_cg_cn/gamer/api/login`,
+				// 这个接口只收 POST：不管带不带参数，GET 一律 405 Method Not Allowed，
+				// 看上去像「接口挂了」。getData 靠 body 是否存在决定 GET/POST，
+				// 所以必须挂一个空对象，不能只写 url
+				body: {},
+				types: 'cloud'
+			},
+			// 账号是否被限制使用云原神（封禁 / 防沉迷）
+			// 与 -100「登录已失效」互斥：token 失效时这个接口同样回 -100，
+			// 所以它只在 token 仍有效（login / wallet 正常）时才有判断意义。
+			// 返回 { is_forbidden, forbidden_info: { title, reason, endTime, displayReason } }
+			cloudForbidden: {
+				url: `${mys.cloud_api}/hk4e_cg_cn/gamer/api/getUserForbiddenInfo`,
+				body: {},
 				types: 'cloud'
 			},
 			cloudReward: {
