@@ -150,9 +150,14 @@ async function task() {
     if (set.isNoteTask) return DailyNoteTask()
   })
   // 自动兑换码：官方前瞻直播码只在开播前后几小时存在，10 分钟检查一次足够
-  // 不再给空值兜默认 cron：那样把 redeemTask 留空也关不掉任务，还会绕过上面
-  // 「空 cron 不注册」的提示。想关就用 isRedeemAuto 开关。
-  scheduleSafe("自动兑换码", set.redeemTask, () => redeemAutoTask())
+  //
+  // 这里要区分「字段缺失」和「显式留空」：
+  // redeemTask 是 1.4.0 才加进模板的，而 config.yaml 只在整份文件不存在时才会
+  // 从模板复制，从不做字段补全。老部署升上来时这一行根本不存在，若也不兜默认值
+  // 就静默不注册，自动兑换看起来「开着却从来不跑」。
+  // 显式留空（null / ""）仍然是「不注册」，想关请用 isRedeemAuto 开关。
+  const redeemCron = set.redeemTask === undefined ? "0 */10 * * * ?" : set.redeemTask
+  scheduleSafe("自动兑换码", redeemCron, () => redeemAutoTask())
 }
 
 /**

@@ -337,6 +337,14 @@ class GsCfg {
     const exact = `${dir}${name}.yaml`
     if (fs.existsSync(exact)) return exact
 
+    // 前缀回退只对「本身已带后缀」的标识生效。官方机器人的 user_id 是
+    // `机器人号-用户OpenID`：`机器人号-` 这段是共用的，只有后缀才区分用户，
+    // 所以按 `<name>-` 去匹配挑到的一定是这个人自己的历史文件。
+    // 纯数字标识（数字 QQ）没有后缀，若也做前缀匹配，`102053821-` 会把同一个
+    // 机器人号下所有用户都算成候选，读写都会落到别人的凭据上。这种形态只认
+    // `<name>.yaml`，找不到就当没有 —— 调用方会退回标准名，读写仍然一致。
+    if (!name.includes("-")) return null
+
     // 历史命名：qq-<后缀>.yaml
     let candidates
     try {

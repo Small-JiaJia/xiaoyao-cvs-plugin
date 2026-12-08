@@ -40,7 +40,9 @@ export const rule = {
 		describe: "绑定ck自动获取sk"
 	},
 	cloudToken: {
-		reg: "^(.*)ct(.*)$",
+		// 只认粘贴串里真实出现的 `ct=`：原来写 `(.*)ct(.*)`，任何含 ct 的英文
+		// 消息都会被拦下来打一条「未包含devId字段」的日志，白噪音
+		reg: "^(.*)ct=(.*)$",
 		describe: "云原神签到token获取"
 	},
 	delSign: {

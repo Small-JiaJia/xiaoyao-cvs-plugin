@@ -2,6 +2,9 @@ import fs from "fs"
 import { pipeline } from "stream"
 import { promisify } from "util"
 import path from "node:path"
+// readJSON 的第二个参数也叫 path（字符串），会把上面这个模块名遮住，
+// 所以这两个函数用别名导入，别在 readJSON 里直接写 path.xxx
+import { dirname as pathDirname, basename as pathBasename } from "node:path"
 import fetch from "node-fetch"
 import lodash from "lodash"
 const _path = process.cwd()
@@ -45,12 +48,26 @@ let Data = {
         // 坏文件不能让整个插件起不来：Note.js 在模块顶层就要读 tempData.json，
         // 这里裸 parse 抛出去会让 import 直接中断，所有指令一起失效。
         // 备份一份再去空对象，数据还能人工恢复。
-        const bak = `${file}.bad-${Date.now()}`
+        //
+        // 只留一份备份：坏状态会一直持续到下次写入，而 #体力 每次都会读一遍，
+        // 每读一次复制一份的话，几天就能在这个目录里堆出上百个同样的文件。
+        const bakDir = pathDirname(file)
+        const bakBase = pathBasename(file)
+        let hasBak = false
         try {
-          fs.copyFileSync(file, bak)
+          hasBak = fs.readdirSync(bakDir).some(f => f.startsWith(`${bakBase}.bad-`))
         } catch { }
+        let bak = null
+        if (!hasBak) {
+          bak = `${file}.bad-${Date.now()}`
+          try {
+            fs.copyFileSync(file, bak)
+          } catch {
+            bak = null
+          }
+        }
         globalThis.Bot?.logger?.error?.(
-          `[Data] ${file} 解析失败，已备份为 ${bak}：${err.message}`
+          `[Data] ${file} 解析失败${bak ? `，已备份为 ${bak}` : "（已有备份，跳过复制）"}：${err.message}`
         )
         return {}
       }

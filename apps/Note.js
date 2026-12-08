@@ -136,7 +136,10 @@ async function getDailyNote(uid, cookie) {
 }
 export async function saveJson() {
   let path = "data/NoteCookie/NoteCookie.json"
-  fs.writeFileSync(path, JSON.stringify(NoteCookie, "", "\t"))
+  // 同 tempData：扫码 / 刷新期间被打断也不能留半截文件，否则下次读整份作废
+  let tmp = `${path}.tmp`
+  fs.writeFileSync(tmp, JSON.stringify(NoteCookie, "", "\t"))
+  fs.renameSync(tmp, path)
 }
 
 export async function noteTask(e) {
@@ -376,7 +379,12 @@ export async function Note_appoint(e) {
     temp,
     type
   }
-  fs.writeFileSync(tempDataUrl + "/tempData.json", JSON.stringify(tempData))
+  // 直接覆盖写：进程正好在这几百字节里被杀掉，就留下半截 json，
+  // 下次读要当坏文件处理（还会连带备份）。先写同目录临时文件再改名，
+  // 结果要么是旧的完整内容，要么是新的完整内容，不会出现半截文件。
+  const tmpFile = tempDataUrl + "/tempData.json.tmp"
+  fs.writeFileSync(tmpFile, JSON.stringify(tempData))
+  fs.renameSync(tmpFile, tempDataUrl + "/tempData.json")
   init()
   e.reply(sendMsg)
   return true
