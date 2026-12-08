@@ -41,8 +41,10 @@ export const rule = {
 	},
 	cloudToken: {
 		// 只认粘贴串里真实出现的 `ct=`：原来写 `(.*)ct(.*)`，任何含 ct 的英文
-		// 消息都会被拦下来打一条「未包含devId字段」的日志，白噪音
-		reg: "^(.*)ct=(.*)$",
+		// 消息都会被拦下来打一条「未包含devId字段」的日志，白噪音。
+		// 后面单独列 ct / si / devId：发这三个词是「看格式提示」的入口，
+		// 它不满足 `ct=` 分支，不补就再也进不去 handler 里那句 includes 判断
+		reg: "^(.*)ct=(.*)$|^(ct|si|devId)$",
 		describe: "云原神签到token获取"
 	},
 	delSign: {

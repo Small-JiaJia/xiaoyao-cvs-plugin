@@ -220,7 +220,10 @@ class GsCfg {
     let ck = []
     // let ckQQ = {}
     let dir = `plugins/${plugin}/data/yaml/`
-    let files = fs.readdirSync(dir).filter(file => file.endsWith(".yaml"))
+    // 目录可能压根不存在：只有写入凭据（扫码绑定 / 云原神绑定）时才会创建。
+    // 只开米游币一路、又没有云原神账号的部署，bbsTask 第二行就调这里，
+    // 裸 readdirSync 会抛 ENOENT，整个米游币签到当次不跑，每天记一条「定时任务失败」
+    let files = fs.existsSync(dir) ? fs.readdirSync(dir).filter(file => file.endsWith(".yaml")) : []
 
     const readFile = promisify(fs.readFile)
 
