@@ -608,7 +608,7 @@ export default class miHoYoApi {
         return sign
     }
 	getStoken(userId) {
-		let file = `${yamlDataUrl}/${userId}.yaml`
+		let file = gsCfg.userYamlPath(yamlDataUrl, userId)
 		try {
 			let ck = fs.readFileSync(file, 'utf-8')
 			ck = YAML.parse(ck)

@@ -255,14 +255,31 @@ function cached(key, fn) {
   return entry.promise
 }
 
+/**
+ * 社区码表 → 码列表
+ *
+ * 这个接口有两种返回形态：带 `retcode: 0` 的，和不带 retcode 的裸分组
+ * （{"genshin":[...],"hsr":[...],"zzz":[...]}）。只按 retcode 判会把裸分组
+ * 当成失败（undefined !== 0 恒为真），社区源就整条失效。
+ * 所以以「对应游戏的数组在不在」为准，retcode 只在真的出现时校验。
+ *
+ * @param {object} data 接口原始返回
+ * @param {string} source 游戏对应的字段名（genshin / hsr / zzz）
+ */
+export function communityRows(data, source, now = Math.floor(Date.now() / 1000)) {
+  const rows = data?.[source]
+  if ((data?.retcode !== undefined && data.retcode !== 0) || !Array.isArray(rows)) {
+    throw new Error("社区码表结构异常")
+  }
+  return normalizeCodes(rows, now)
+}
+
 /** 社区码表兜底源。挂了只影响取码，手动指定码不受影响 */
 async function communityCodes(game) {
   const source = REDEEM_GAMES[game].source
   if (!source) throw new Error("该游戏没有社区码表")
   const data = await cached("community", () => requestJson("https://db.hashblen.com/codes"))
-  const rows = data?.[source]
-  if (data.retcode !== 0 || !Array.isArray(rows)) throw new Error("社区码表结构异常")
-  return normalizeCodes(rows)
+  return communityRows(data, source)
 }
 
 /**

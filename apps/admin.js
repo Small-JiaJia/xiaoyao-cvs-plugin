@@ -17,9 +17,10 @@ let sysCfgReg = `^#逍遥设置\\s*(${lodash.keys(cfgMap).join("|")})?\\s*(.*)$`
 export const rule = {
   testPrivate: {
     hashMark: true,
-    // 临时的自测入口：验证完就删（连同 apps/index.js 里的导出）
+    // 主人专用：逐个候选发一条，确认私聊回报走通了哪一路。
+    // 官方机器人拿不到好友列表，排查私聊失败时只能靠这条指令，保留不删
     reg: "^#*(测试私聊|私聊测试)$",
-    describe: "【#管理】（临时）检测私聊回报通道"
+    describe: "【#管理】检测私聊回报通道"
   },
   updateMiaoPlugin: {
     hashMark: true,

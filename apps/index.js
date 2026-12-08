@@ -150,7 +150,9 @@ async function task() {
     if (set.isNoteTask) return DailyNoteTask()
   })
   // 自动兑换码：官方前瞻直播码只在开播前后几小时存在，10 分钟检查一次足够
-  scheduleSafe("自动兑换码", set.redeemTask || "0 */10 * * * ?", () => redeemAutoTask())
+  // 不再给空值兜默认 cron：那样把 redeemTask 留空也关不掉任务，还会绕过上面
+  // 「空 cron 不注册」的提示。想关就用 isRedeemAuto 开关。
+  scheduleSafe("自动兑换码", set.redeemTask, () => redeemAutoTask())
 }
 
 /**

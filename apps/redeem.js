@@ -480,7 +480,16 @@ async function exchangeAll({ e, game, cookie, codes, subscription = null, batch 
       if (subscription) {
         // 自动任务跳过已经有结论的码，避免每次重复请求
         const raw = await redis.get(stateKey)
-        const state = raw ? JSON.parse(raw) : {}
+        // 缓存值坏了只该丢这一条记录，不能让整个订阅本轮中断
+        let state = {}
+        if (raw) {
+          try {
+            state = JSON.parse(raw) || {}
+          } catch {
+            state = {}
+            await redis.del(stateKey).catch?.(() => {})
+          }
+        }
         if (state.done || (state.attempts || 0) >= MAX_ATTEMPTS) continue
         // 累加而不是恒定 1：否则网络抖动 / 冷却这类非终结失败会被无限重试
         tried = Number(state.attempts) || 0

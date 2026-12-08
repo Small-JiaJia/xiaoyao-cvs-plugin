@@ -187,9 +187,6 @@ export async function gclog(e) {
 async function getAuthKey(e, user,data={
 	auth_appid:'webview_gacha'
 }) {
-	if (!e.uid) {
-		e.uid = e?.runtime?.user?._regUid
-	}
 	e.region = getServer(e.uid)
 	let authkeyrow = await user.getData("authKey", data);
 	if (!authkeyrow?.data) {
@@ -343,7 +340,7 @@ export async function cloudToken(e) {
 		sign: true
 	}
 	let yamlStr = YAML.stringify(datalist);
-	fs.writeFileSync(`${yunpath}${e.user_id}.yaml`, yamlStr, 'utf8');
+	fs.writeFileSync(gsCfg.userYamlPath(yunpath, e.user_id), yamlStr, 'utf8');
 	e.reply("云原神cookie保存成功~\n您后续可发送【#云原神查询】获取使用时间~")
 	return true;
 }
@@ -357,7 +354,7 @@ export async function delSign(e) {
 	let ltuids = []
 	if (isSk) {
 		try {
-			const file = `${url}/${e.user_id}.yaml`;
+			const file = gsCfg.userYamlPath(url, e.user_id);
 			if (fs.existsSync(file)) {
 				const ck = YAML.parse(fs.readFileSync(file, "utf8")) || {}
 				for (const item of Object.values(ck)) {

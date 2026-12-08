@@ -1027,7 +1027,6 @@ export default class user {
                     }
                 };
                 e.reply(res.message)
-                this.e.reply(res.message)
                 await utils.sleepAsync(15000);
             }
             msg = `米社签到任务完成\n` + this.allSign.sendReply()
@@ -1307,7 +1306,8 @@ export default class user {
     }
 
     getyunToken(e) {
-        let file = `${this.yunPath}${e.user_id}.yaml`
+        // 与写入端共用同一套命名规则，带冒号的标识不会写得进去、读不出来
+        let file = gsCfg.userYamlPath(this.yunPath, e.user_id)
         try {
             let ck = fs.readFileSync(file, 'utf-8')
             ck = YAML.parse(ck)
@@ -1379,9 +1379,6 @@ export default class user {
                 skuid = BotConfig.NoteCookie[e.user_id];
             }
         }
-        if (!uid) {
-            uid = e.runtime?.user?._regUid
-        }
         // 只在本函数真的读到值时才覆盖：扫码绑定流程里 e.cookie 是刚由接口写入的，
         // 这里若用 undefined 覆盖会让后续 userGameInfo 请求不带 Cookie，直接查不到角色
         if (uid) this.e.uid = uid;
@@ -1429,7 +1426,7 @@ export default class user {
     }
 
     getStoken(userId) {
-        let file = `${yamlDataUrl}/${userId}.yaml`
+        let file = gsCfg.userYamlPath(yamlDataUrl, userId)
         try {
             let ck = fs.readFileSync(file, 'utf-8')
             ck = YAML.parse(ck)
@@ -1623,7 +1620,7 @@ export default class user {
         if (type != "stoken") {
             path = cloudDataUrl
         }
-        let file = `${path}/${e.user_id}.yaml`
+        let file = gsCfg.userYamlPath(path, e.user_id)
         if (!fs.existsSync(file)) {
             e.reply?.(`未找到绑定记录，无需删除`)
             return false

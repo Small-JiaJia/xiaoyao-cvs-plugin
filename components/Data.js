@@ -36,9 +36,24 @@ let Data = {
     }
     // 检查并创建目录
     Data.createDir(root, path, true)
-    if (fs.existsSync(`${root}/${path}`)) {
-      let jsonRet = fs.readFileSync(`${root}/${path}`, "utf8")
-      return JSON.parse(jsonRet)
+    const file = `${root}/${path}`
+    if (fs.existsSync(file)) {
+      const jsonRet = fs.readFileSync(file, "utf8")
+      try {
+        return JSON.parse(jsonRet)
+      } catch (err) {
+        // 坏文件不能让整个插件起不来：Note.js 在模块顶层就要读 tempData.json，
+        // 这里裸 parse 抛出去会让 import 直接中断，所有指令一起失效。
+        // 备份一份再去空对象，数据还能人工恢复。
+        const bak = `${file}.bad-${Date.now()}`
+        try {
+          fs.copyFileSync(file, bak)
+        } catch { }
+        globalThis.Bot?.logger?.error?.(
+          `[Data] ${file} 解析失败，已备份为 ${bak}：${err.message}`
+        )
+        return {}
+      }
     }
     return {}
   },

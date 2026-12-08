@@ -137,7 +137,9 @@ class GsCfg {
     let ck = {}
     let ckQQ = {}
     let dir = "./data/MysCookie/"
-    let files = fs.readdirSync(dir).filter(file => file.endsWith(".yaml"))
+    // V3 下这个目录可能压根不存在（凭据由 genshin 的 NoteUser 管），
+    // 裸 readdirSync 会抛，整个查询链一起断
+    let files = fs.existsSync(dir) ? fs.readdirSync(dir).filter(file => file.endsWith(".yaml")) : []
 
     const readFile = promisify(fs.readFile)
 
@@ -169,7 +171,9 @@ class GsCfg {
     let ckQQ = {}
     let qqCk = {}
     let dir = "./data/MysCookie/"
-    let files = fs.readdirSync(dir).filter(file => file.endsWith(".yaml"))
+    // V3 下这个目录可能压根不存在（凭据由 genshin 的 NoteUser 管），
+    // 裸 readdirSync 会抛，整个查询链一起断
+    let files = fs.existsSync(dir) ? fs.readdirSync(dir).filter(file => file.endsWith(".yaml")) : []
 
     const readFile = promisify(fs.readFile)
 
@@ -246,7 +250,7 @@ class GsCfg {
     const fromDb = await this.getCkFromDb(userId)
     if (!lodash.isEmpty(fromDb)) return fromDb
 
-    let file = `./data/MysCookie/${userId}.yaml`
+    let file = this.userYamlPath("./data/MysCookie", userId)
     try {
       let ck = fs.readFileSync(file, "utf-8")
       ck = YAML.parse(ck)
@@ -271,7 +275,7 @@ class GsCfg {
   }
 
   getBingCookie(userId) {
-    let file = `./data/MysCookie/${userId}.yaml`
+    let file = this.userYamlPath("./data/MysCookie", userId)
     try {
       let ck = fs.readFileSync(file, "utf-8")
       ck = YAML.parse(ck)
@@ -357,6 +361,30 @@ class GsCfg {
     const dir = `./plugins/${plugin}/data/yaml/`
     const name = this.safeUserFile(userId)
     return this.resolveStokenFile(userId) || `${dir}${name}.yaml`
+  }
+
+  /**
+   * 拼某个用户的 yaml 路径（yaml / yunToken 两类目录共用）
+   *
+   * 写入一律用安全化后的名字；读取、删除优先安全名，找不到再回退原始 id，
+   * 兼容历史上直接用原始 id 命名的文件。带冒号的频道 id 在 Windows 上本来就
+   * 写不进去，统一之后写和读用的是同一个名字，不会再「写得进去、读不出来」。
+   *
+   * @param {string} dir 目录，有没有结尾斜杠都行
+   * @param {string} userId 原始标识
+   * @returns {string} 路径（不保证存在）
+   */
+  userYamlPath(dir, userId) {
+    const base = String(dir ?? "").replace(/[\\/]+$/, "")
+    const safe = this.safeUserFile(userId)
+    const safeFile = `${base}/${safe}.yaml`
+    if (fs.existsSync(safeFile)) return safeFile
+    const raw = String(userId ?? "")
+    if (raw && raw !== safe) {
+      const rawFile = `${base}/${raw}.yaml`
+      if (fs.existsSync(rawFile)) return rawFile
+    }
+    return safeFile
   }
 
   saveBingStoken(userId, data) {
