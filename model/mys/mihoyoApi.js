@@ -334,31 +334,6 @@ export default class miHoYoApi {
 				url: `${mys.web_api}/auth/api/getCookieAccountInfoByGameToken`,
 				query: `account_id=${data.uid}&game_token=${data.token}`
 			},
-			createOrder:{
-				url:`${mys.hk4_sdk}/hk4e_cn/mdk/atropos/api/createOrder`,
-				body: {
-					"special_info": "topup_center",
-					"order": data.order,
-					"sign":  this.gen_sign(data.order)
-				},
-				types:'pay'
-			},
-			goodsList:{
-				url:`${mys.hk4_sdk}/hk4e_cn/mdk/shopwindow/shopwindow/fetchGoods`,
-				body:{
-					"released_flag": true,
-					"game": "hk4e_cn",
-					"region": "cn_gf01",
-					"uid": "1",
-					"account": "1"
-				},
-				types:'pay'
-			},
-			checkOrder:{
-				url:`${mys.hk4_sdk}/hk4e_cn/mdk/atropos/api/checkOrder`,
-				query:`game=hk4e_cn&region=${utils.getServer(data.uid)}&order_no=${data.order_no}&uid=${data.uid}`,
-				types:'pay'
-			}
 		}
 		if (!urlMap[type]) return false
 		let {
@@ -596,17 +571,6 @@ export default class miHoYoApi {
 		}
 		return header;
 	}
-	gen_sign(data) {
-		if(!data) return ''
-        let d = Object.keys(data).sort()
-        let news = {}
-        for (const item of d) {
-            news[item] = data[item]
-        }
-        // let sign = this.HMCASHA256(Object.values(news).join(''))
-		let sign = crypto.createHmac('sha256','6bdc3982c25f3f3c38668a32d287d16b').update(Object.values(news).join('')).digest('hex')
-        return sign
-    }
 	getStoken(userId) {
 		let file = gsCfg.userYamlPath(yamlDataUrl, userId)
 		try {
