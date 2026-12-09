@@ -19,7 +19,6 @@ import { getBan } from './signBan.js'
 
 const _path = process.cwd();
 const plugin = "xiaoyao-cvs-plugin"
-const nameData = ["原神", "崩坏3", "崩坏2", "未定事件簿", "星布谷地"];
 
 /**
  * 扫码登录 / stoken 绑定时需要查询角色列表的游戏。
@@ -1043,6 +1042,12 @@ export default class user {
             }
             userIdkeys = dedupe.keys
             let tips = ['开始米社签到任务']
+            // 一个游戏都没勾时这一趟什么都不签。定时任务是每天自己跑一次，
+            // 不说明的话用户只会觉得「今天怎么没签到」，翻日志也看不出原因
+            if (!this.configSign.signlist?.length) {
+                tips.push('\n⚠ 游戏签到开关全部关闭（锅巴 → 游戏签到），本轮不签任何游戏')
+                Bot.logger.warn('[签到] 游戏签到开关全部关闭，本轮不签任何游戏')
+            }
             // 实测 12-07（19 人）69 秒/人、12-08（16 人）84 秒/人：每个版块固定要等 3 秒
             // （7 个版块就 21 秒），再叠加逐角色的签到请求。原来按 45 秒/人 估，
             // 16 人的任务比预告晚了 10 分钟。定时任务开始前还会随机等 1~20 秒。
