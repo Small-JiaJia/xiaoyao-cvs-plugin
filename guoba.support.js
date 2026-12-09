@@ -245,8 +245,8 @@ export function supportGuoba() {
           component: "Switch"
         },
         // ---- 游戏签到开关（落到 config.yaml 的 signGames，旧 signlist 仍兼容）----
-        // 关掉的游戏连「有没有绑这个游戏」都不查，省一次请求加三秒等待
-        { component: "Divider", label: "游戏清单（关掉的游戏不查询、不签到）" },
+        // 签到时不查关掉游戏的绑定，省一次请求加三秒等待；#签到查询、#体力、面板等查询只看 CK，不受这里影响
+        { component: "Divider", label: "游戏清单（关掉只影响签到，#体力/面板等查询不受影响）" },
         ...signGameSchemas(),
         { component: "Divider", label: "米游币签到（社区，和游戏内签到是两件事）" },
         {
