@@ -449,7 +449,20 @@ async function exchangeAll({ e, game, cookie, codes, subscription = null, batch 
   // 账号级节流键：优先用 ck 里的 ltuid，取不到才退化成角色 id
   const accId = cookieAccountId(cookie)
 
-  const { retcode, roles } = await getRoles(game, cookie)
+  let roleData
+  try {
+    roleData = await getRoles(game, cookie)
+  } catch (err) {
+    // 查角色只是兑换的前置步骤，超时/网络异常下一轮还会重试。
+    // 自动任务里静默跳过，别把一个临时超时报成「自动兑换失败」；手动/一键模式给用户一句提示
+    const msg = err?.message || "网络异常"
+    if (subscription) {
+      Bot.logger.mark(`[兑换码] ${game} 查询角色失败：${msg}，本轮跳过`)
+      return []
+    }
+    return [`查询角色失败：${msg}，请稍后再试`]
+  }
+  const { retcode, roles } = roleData
   if (retcode !== 0) {
     // 查角色失败要分情况说清楚，不能一律当成「登录失效」让用户白去重扫：
     // -100 才是凭据问题；风控和限额重扫也没用
@@ -695,7 +708,12 @@ export async function redeemAutoTask() {
           pending.get(tk).blocks.push({ qq: sub.qq, game: REDEEM_GAMES[sub.game].name, lines })
         }
       } catch (err) {
-        Bot.logger.error(`[兑换码] 自动兑换失败（${sub.game}）：${err.message}`)
+        const msg = err?.message || String(err)
+        if (/请求超时|aborted|timeout/i.test(msg)) {
+          Bot.logger.warn(`[兑换码] 自动兑换超时（${sub.game}），下一轮重试`)
+        } else {
+          Bot.logger.error(`[兑换码] 自动兑换失败（${sub.game}）：${msg}`)
+        }
       }
     }
 

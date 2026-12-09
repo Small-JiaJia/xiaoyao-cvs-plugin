@@ -185,6 +185,14 @@ export async function requestJson(url, options = {}) {
       throw new Error("接口返回格式异常")
     }
     return data
+  } catch (err) {
+    // 超时被 AbortController 中断时，原始信息是英文的 The operation was aborted.
+    // 统一成一句能直接展示给用户的中文，自动任务也方便按「超时」降级处理
+    if (err?.name === "AbortError" || err?.name === "TimeoutError" ||
+      /aborted|timeout/i.test(String(err?.message || ""))) {
+      throw new Error("请求超时")
+    }
+    throw err
   } finally {
     clearTimeout(timer)
   }
