@@ -17,10 +17,10 @@ const JSON_FIELDS = ["sys.", "mb."]
 const isJsonField = key => JSON_FIELDS.some(p => String(key).startsWith(p))
 
 /**
- * 三类签到任务的开关与定时：落 config.yaml 顶层。
+ * 三类签到任务的启用开关、定时与成功推送：落 config.yaml 顶层。
  *
- * 这些值在 apps/index.js 的 task() 注册定时任务时读一次，不是每轮重读，
- * 所以面板上必须写明「保存后需重启生效」——不然用户关掉开关，还以为当天就不跑了。
+ * 启用与定时在 apps/index.js 的 task() 注册任务时读一次，改完需重启；
+ * 三个成功推送开关由每次任务实例化时读取，改完即时生效。
  */
 const SIGN_DEFAULTS = {
   isSign: false,
@@ -39,11 +39,11 @@ const SIGN_BOOLS = new Set([
   "isSign", "isAllSign", "ismysSign", "isPushSign", "isCloudSign", "isCloudSignMsg"
 ])
 
-/** 定时表达式对应的面板名称，报错时说人话 */
-const SIGN_TIME_LABELS = {
-  allSignTime: "米游社签到 · 定时",
-  mysBbsTime: "米游币签到 · 定时",
-  cloudSignTime: "云原神签到 · 定时"
+/** 定时表达式对应的面板名称与启用开关：任务没启用时允许留空 */
+const SIGN_TIME_TASKS = {
+  allSignTime: { label: "米游社签到 · 定时", enabled: "isSign" },
+  mysBbsTime: { label: "米游币签到 · 定时", enabled: "ismysSign" },
+  cloudSignTime: { label: "云原神签到 · 定时", enabled: "isCloudSign" }
 }
 
 /** config.yaml 顶层字段，readYaml 时取出来给面板显示 */
@@ -224,24 +224,24 @@ export function supportGuoba() {
         },
         // ---- 自动签到：三个任务各自独立，开关 + 定时 + 推送 ----
         // 开关与时间只在启动时读一次，所以每组都标明「重启生效」
-        { component: "Divider", label: "自动签到（保存后需重启生效）" },
+        { component: "Divider", label: "自动签到（启用与定时改完需重启）" },
         {
           field: "isSign",
           label: "米游社签到 · 启用",
-          bottomHelpMessage: "每天按下面的时间自动签游戏内每日签到。签哪些游戏看下一段的游戏清单",
+          bottomHelpMessage: "每天按下面的时间自动签游戏内每日签到，签哪些游戏看下一段的游戏清单；改完需重启",
           component: "Switch"
         },
         {
           field: "allSignTime",
           label: "米游社签到 · 定时",
-          bottomHelpMessage: "Cron 表达式，六位：秒 分 时 日 月 周。默认 0 2 0 * * ?（每天 00:02）；留空任务会静默消失，想暂停请关上面的启用开关",
+          bottomHelpMessage: "Cron 六位：秒 分 时 日 月 周。默认 0 2 0 * * ?（每天 00:02）；任务启用时不能留空，改完需重启",
           component: "Input",
           componentProps: { placeholder: "0 2 0 * * ?" }
         },
         {
           field: "isAllSign",
           label: "米游社签到 · 成功推送",
-          bottomHelpMessage: "签到成功后私聊发一条「自动签到成功」。当天已签、失败都不推；关掉只影响私聊，面板和日志照常记录",
+          bottomHelpMessage: "签到成功后私聊发一条「自动签到成功」。当天已签、失败都不推；改完即时生效，不用重启",
           component: "Switch"
         },
         // ---- 游戏签到开关（落到 config.yaml 的 signGames，旧 signlist 仍兼容）----
@@ -252,40 +252,40 @@ export function supportGuoba() {
         {
           field: "ismysSign",
           label: "米游币签到 · 启用",
-          bottomHelpMessage: "米游币任务与社区签到，按米游社账号跑，与游戏内签到互不影响",
+          bottomHelpMessage: "米游币任务与社区签到，按米游社账号跑，与游戏内签到互不影响；改完需重启",
           component: "Switch"
         },
         {
           field: "mysBbsTime",
           label: "米游币签到 · 定时",
-          bottomHelpMessage: "Cron 表达式，默认 0 2 0 * * ?（每天 00:02）；留空任务会静默消失",
+          bottomHelpMessage: "Cron 六位：秒 分 时 日 月 周。默认 0 2 0 * * ?（每天 00:02）；任务启用时不能留空，改完需重启",
           component: "Input",
           componentProps: { placeholder: "0 2 0 * * ?" }
         },
         {
           field: "isPushSign",
           label: "米游币签到 · 成功推送",
-          bottomHelpMessage: "只有本轮真的签到成功才推，已签和失败都不推",
+          bottomHelpMessage: "只有本轮真的签到成功才推，已签和失败都不推；改完即时生效，不用重启",
           component: "Switch"
         },
         { component: "Divider", label: "云原神签到（每天 04:00 重置）" },
         {
           field: "isCloudSign",
           label: "云原神签到 · 启用",
-          bottomHelpMessage: "按天领云原神奖励，和游戏内签到互不影响；凭据需先 #云原神绑定",
+          bottomHelpMessage: "按天领云原神奖励，和游戏内签到互不影响；凭据需先 #云原神绑定；改完需重启",
           component: "Switch"
         },
         {
           field: "cloudSignTime",
           label: "云原神签到 · 定时",
-          bottomHelpMessage: "Cron 表达式，默认 0 2 4 * * ?（每天 04:02）；留空任务会静默消失",
+          bottomHelpMessage: "Cron 六位：秒 分 时 日 月 周。默认 0 2 4 * * ?（每天 04:02）；任务启用时不能留空，改完需重启",
           component: "Input",
           componentProps: { placeholder: "0 2 4 * * ?" }
         },
         {
           field: "isCloudSignMsg",
           label: "云原神签到 · 成功推送",
-          bottomHelpMessage: "只有本轮确认领到奖励才推；当天已领、失败都不推",
+          bottomHelpMessage: "只有本轮确认领到奖励才推；当天已领、失败都不推；改完即时生效，不用重启",
           component: "Switch"
         },
         // ---- 外部推送（存 config/config.yaml 的 push 段）----
@@ -350,18 +350,18 @@ export function supportGuoba() {
         return data
       },
       setConfigData(data, { Result }) {
-        // 定时表达式留空或段数不对，重启后任务会静默消失（scheduleSafe 只记一条 error），
-        // 用户在面板上完全看不出来。想在保存时就拦住，避免「以为改好了，其实没跑」
-        for (const [ key, label ] of Object.entries(SIGN_TIME_LABELS)) {
+        // 只校验已启用的任务：停用的任务允许留空，避免「关掉功能却连别的设置都存不了」
+        for (const [ key, { label, enabled } ] of Object.entries(SIGN_TIME_TASKS)) {
+          if (!toBool(data[enabled])) continue
           const v = data[key]
           if (v === undefined) continue
           const cron = String(v ?? "").trim()
           if (!cron) {
-            return Result.error(`${label} 不能留空；想暂停这个任务，请关掉它上面的启用开关`)
+            return Result.error(`${label} 不能留空：该任务已启用。想暂停请先关掉启用开关`)
           }
           const parts = cron.split(/\s+/).length
-          if (parts < 5 || parts > 6) {
-            return Result.error(`${label} 的 Cron 表达式应为 5 位或 6 位（秒 分 时 日 月 周），当前是 ${parts} 段`)
+          if (parts !== 6) {
+            return Result.error(`${label} 的 Cron 应为六位：秒 分 时 日 月 周，当前是 ${parts} 段`)
           }
         }
         const jsonPart = {}

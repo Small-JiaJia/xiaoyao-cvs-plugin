@@ -4,6 +4,7 @@
     "forumId": "1",
     "gids": 1,
     "name": "崩坏3",
+    "signable": true,
     "url": "https://bbs.mihoyo.com/bh3/",
     "otherName":["bh3","崩崩崩","崩坏3"]
   },
@@ -12,6 +13,7 @@
     "forumId": "26",
     "gids": 2,
     "name": "原神",
+    "signable": true,
     "url": "https://bbs.mihoyo.com/ys/",
     "otherName":["原神"]
   },
@@ -20,6 +22,7 @@
     "forumId": "30",
     "gids": 3,
     "name": "崩坏2",
+    "signable": true,
     "url": "https://bbs.mihoyo.com/bh2/",
     "otherName":["bh2","崩崩","崩坏2"]
   },
@@ -28,6 +31,7 @@
     "forumId": "37",
     "gids": 4,
     "name": "未定事件簿",
+    "signable": true,
     "url": "https://bbs.mihoyo.com/wd/",
     "otherName":["事件簿","未定事件簿","未定"]
   },
@@ -45,6 +49,7 @@
     "forumId": "52",
     "gids": 6,
     "name": "崩坏星穹铁道",
+    "signable": true,
     "url": "https://bbs.mihoyo.com/sr/",
     "otherName":["sr","星铁","穹轨","崩坏星穹铁道"]
   },
@@ -53,6 +58,7 @@
      "forumId": "57",
      "gids": 8,
      "name": "绝区零",
+     "signable": true,
      "url": "https://bbs.mihoyo.com/zzz/",
      "otherName":["绝区零","zzz"]
   },
@@ -61,6 +67,7 @@
      "forumId": "48",
      "gids": 10,
      "name": "星布谷地",
+     "signable": true,
      "url": "https://bbs.mihoyo.com/planet/",
      "otherName":["星布谷地","谷地","星布"]
   }

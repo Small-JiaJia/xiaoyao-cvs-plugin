@@ -454,14 +454,15 @@ class GsCfg {
 /**
  * 参与游戏内签到的游戏清单
  *
- * 直接从 defSet/json/mys.json 派生出「game !== false 的版块」，
- * 以前这里、锅巴面板、配置默认值各抄一份，版本更新加游戏时漏改一处就少签一个。
+ * 从 defSet/json/mys.json 里取显式写了 "signable": true 的版块。
+ * 以前这里、锅巴面板、配置默认值各抄一份，版本更新加游戏时漏改一处就少签一个；
+ * 现在用 signable 标记，新增社区版块忘写也不会被误当成游戏。
  * 顺序跟随 json，面板里显示的顺序也一致。
  */
 function readSignGames() {
   try {
     const list = JSON.parse(fs.readFileSync(new URL("../defSet/json/mys.json", import.meta.url), "utf8"))
-      .filter(v => v && v.game !== false && v.name)
+      .filter(v => v && v.signable === true && v.name)
       .map(v => String(v.name))
     if (list.length) return list
   } catch (error) {

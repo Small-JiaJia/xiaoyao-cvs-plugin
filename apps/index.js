@@ -138,15 +138,10 @@ function reportTaskError(name, err) {
 async function task() {
   if (typeof test != "undefined") return
   let set = gsCfg.getfileYaml(`${_path}/plugins/xiaoyao-cvs-plugin/config/`, "config")
-  scheduleSafe("米游币签到", set.mysBbsTime, () => {
-    if (set.ismysSign) return signTask("bbs")
-  })
-  scheduleSafe("米游签到", set.allSignTime, () => {
-    if (set.isSign) return signTask("mys")
-  })
-  scheduleSafe("云原神签到", set.cloudSignTime, () => {
-    if (set.isCloudSign) return signTask("cloud")
-  })
+  // 停用的任务不注册：留空的 cron 不会在启动时刷一条「任务不会执行」的报错
+  if (set.ismysSign) scheduleSafe("米游币签到", set.mysBbsTime, () => signTask("bbs"))
+  if (set.isSign) scheduleSafe("米游签到", set.allSignTime, () => signTask("mys"))
+  if (set.isCloudSign) scheduleSafe("云原神签到", set.cloudSignTime, () => signTask("cloud"))
   scheduleSafe("体力推送", set.noteTask, () => {
     if (set.isNoteTask) return DailyNoteTask()
   })
