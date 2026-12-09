@@ -403,6 +403,8 @@ const SIGN_TITLES = { cloud: "云原神签到", bbs: "米游币签到", sign: "�
 // 异常兜底：某个任务开了但一直没上报结果（没账号、中途退出），
 // 最多等这么久就把已收到的先发出去，不能攒到第二天
 const GROUP_TIMEOUT = 4 * 60 * 60 * 1000
+// 合并推送失败后的重试间隔：当天没有新任务会再触发 flush，只能自己挂定时器
+const RETRY_DELAY = 5 * 60 * 1000
 
 let group = { date: "", label: "", parts: new Map(), timer: null }
 
@@ -497,8 +499,13 @@ export async function flushSignDigest(reason = "") {
       emptyGroup()
     } else {
       globalThis.Bot?.logger?.warn?.(
-        `[推送] 合并签到汇总未全部送达（第 ${group.retry} 次），保留内容待下轮重发`
+        `[推送] 合并签到汇总未全部送达（第 ${group.retry} 次），${RETRY_DELAY / 60000} 分钟后重试`
       )
+      // 当天三个任务都上报后不会再有 queueSignPush 来触发重发，
+      // 必须自己挂重试定时器；否则保留的 parts 只能等次日被 emptyGroup 清掉
+      clearGroupTimer()
+      group.timer = setTimeout(() => { void flushSignDigest("上次推送失败，重试") }, RETRY_DELAY)
+      group.timer.unref?.()
     }
   } else {
     emptyGroup()

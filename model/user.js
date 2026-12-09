@@ -860,9 +860,14 @@ export default class user {
                 if (probe.ck) {
                     // 刚刚能换出来，说明只是这次请求的时机问题，不删凭证
                     res.message = `米游社登录状态异常，已自动刷新凭据，请重新发送指令`
-                } else if (probe.stokenDead || !entry) {
+                } else if (probe.stokenDead && entry) {
                     res.message = `登录已过期，发送【#扫码绑定】重新扫码即可~`
-                    await this.delSytk(yamlDataUrl, this.e, "stoken", true)
+                    // 只删这个账号（同一 stoken 的角色组）：同一个 QQ 的 yaml 里可能
+                    // 绑了多个米游社账号，整份删会把其他还能用的账号一起清掉
+                    await this.delSytk(yamlDataUrl, this.e, "stoken", false, entry.uid)
+                } else if (!entry) {
+                    // 找不到对应条目，没有可精确定位的目标，不动本地文件
+                    res.message = `登录已过期，发送【#扫码绑定】重新扫码即可~`
                 } else {
                     // 换不出来但也没被判死（网络/风控），保留凭证，下次还能自动救
                     res.message = `米游社接口异常，请稍后重试（已绑定的 stoken 未受影响）`
@@ -1729,10 +1734,12 @@ export default class user {
      * 删除 sk / 云原神 token 文件
      * @param {boolean} delAll 是否整份删除。删除命令没有 uid 参数，语义就是「删我的全部」，
      *   必须整份删，否则会和 delSign 的数据库清理（按文件中全部 ltuid 删除）不一致。
+     * @param {string} [onlyUid] 自动清理时指定要删的账号（yaml 里的游戏 uid）。
+     *   同一个 QQ 的 yaml 可能存了多个米游社账号，自动清理只能删当前这个，不能整份删。
      *   注意：不能在这里调 getCookie()，它会把 e.uid 填成 ltuid 或默认游戏 uid，
      *   导致 ck[e.uid] 命中不了 yaml 的游戏 uid key，出现「提示成功但没删」或只删一部分。
      */
-    async delSytk(path = yamlDataUrl, e, type = "stoken", delAll = false) {
+    async delSytk(path = yamlDataUrl, e, type = "stoken", delAll = false, onlyUid) {
         if (type != "stoken") {
             path = cloudDataUrl
         }
@@ -1749,16 +1756,17 @@ export default class user {
             return false
         }
         const done = () => e.reply?.(`已删除${/米游社|mys|米币|米游币|sk|stoken/.test(e.msg) ? 'stoken' : '云原神token'}`)
-        // 云原神 token 文件、旧版单 uid 平铺格式、未指定 uid、显式要求整份删除
-        if (ck?.yuntoken || ck?.uid || delAll || !e.uid) {
+        const targetUid = onlyUid || e.uid
+        // 云原神 token 文件、旧版单 uid 平铺格式、没有可定位的 uid、显式要求整份删除
+        if (ck?.yuntoken || ck?.uid || delAll || !targetUid) {
             fs.unlinkSync(file)
             done()
             return true
         }
-        let sk = ck[e.uid]
+        let sk = ck[targetUid]
         if (!sk) {
             // 指定的 uid 不在文件里，仍然给个回执，避免用户以为没反应
-            e.reply?.(`未找到 uid:${e.uid} 的绑定记录`)
+            e.reply?.(`未找到 uid:${targetUid} 的绑定记录`)
             return false
         }
         // 同一通行证（stoken 相同）下的多个角色一起删

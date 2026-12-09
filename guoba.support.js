@@ -275,7 +275,7 @@ export function supportGuoba() {
         const signPart = {}
         for (let [ key, value ] of Object.entries(data)) {
           // 面板上的 Switch 有时传字符串，先归一，否则 yaml 里会出现 enable: "true"
-          const isBool = PUSH_BOOLS.has(key) || String(key).startsWith("sign.game.")
+          const isBool = PUSH_BOOLS.has(key) || String(key).startsWith("sign.game.") || String(key) === "isRedeem"
           const val = isBool ? toBool(value) : value
           if (String(key).startsWith("sign.game.")) signPart[key] = val
           else if (isJsonField(key)) jsonPart[key] = val
