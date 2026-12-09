@@ -15,10 +15,13 @@ import moment from 'moment'
 import { refreshCk, saveRefreshedCk, applyToUser, findStokenEntry } from './mys/ckRefresh.js'
 import { readLtuids, hasMysUser } from './mys/orm.js'
 import { queueSignPush } from './push.js'
+import { getBan } from './signBan.js'
 
 const _path = process.cwd();
 const plugin = "xiaoyao-cvs-plugin"
 const nameData = ["原神", "崩坏3", "崩坏2", "未定事件簿", "星布谷地"];
+/** signlist 完全没配时的默认值：全部游戏都签 */
+const DEFAULT_SIGNLIST = ["原神", "崩坏3", "崩坏2", "未定事件簿", "崩坏星穹铁道", "绝区零", "星布谷地"];
 
 /**
  * 扫码登录 / stoken 绑定时需要查询角色列表的游戏。
@@ -266,12 +269,19 @@ export default class user {
         this.configSign = gsCfg.getfileYaml(`${_path}/plugins/xiaoyao-cvs-plugin/config/`, "config");
         // signlist 统一成数组再用：配置里写成「原神|崩坏3」这种竖线串时，
         // 按字符串处理会按字拆开，签到汇总会一段都不剩
-        if (!Array.isArray(this.configSign.signlist)) {
-            this.configSign.signlist = String(this.configSign.signlist || "")
-                .split("|").map(s => s.trim()).filter(Boolean)
-        }
-        if (!this.configSign.signlist.length) {
-            this.configSign.signlist = "原神|崩坏3|崩坏2|未定事件簿|崩坏星穹铁道|绝区零|星布谷地".split("|")
+        const rawSignlist = this.configSign.signlist
+        if (Array.isArray(rawSignlist)) {
+            // 显式数组一律尊重——包括面板上把游戏开关全关后写出的 []，
+            // 以前这里见到空数组就回落到默认全开，用户关了等于没关
+            this.configSign.signlist = rawSignlist.map(v => String(v))
+        } else {
+            const text = String(rawSignlist ?? "").trim()
+            this.configSign.signlist = text
+                ? text.split("|").map(s => s.trim()).filter(Boolean)
+                : DEFAULT_SIGNLIST.slice()
+            if (!this.configSign.signlist.length) {
+                this.configSign.signlist = DEFAULT_SIGNLIST.slice()
+            }
         }
         this.getToken = this.configSign.getToken || ''
         this.getyunToken(this.e)
@@ -363,9 +373,19 @@ export default class user {
     async multiSign(forumData, isCk = false) {
         let upData = [],
             message = '';
+        // 全部游戏都被关掉时，定时任务每个账号都会走到这里。
+        // 只在手动签到（没有 allSign）时回一句，批量场景静默，免得刷一屏同样的提示
+        if (!this.configSign.signlist.length) {
+            return {
+                message: this.allSign ? "" : "所有游戏的签到都已关闭（锅巴面板「游戏签到」里可以重新打开）",
+                upData
+            }
+        }
         if (isCk) {
             await this.cookie(this.e)
         }
+        // 本账号的不签名单：整游戏不签（games）/ 指定角色不签（uids）
+        const ban = getBan(this.e?.user_id)
         for (let forum of forumData) {
             // 大别野这类社区版块不是游戏，没有游戏内签到，跳过
             if (forum.game === false) {
@@ -374,12 +394,18 @@ export default class user {
             if (!(this.configSign.signlist.includes(forum.name))) {
                 continue;
             }
+            // 整个游戏都设成不签：连 userGameInfo 都不查。
+            // 这一步才是真正省时间的地方——每个版块原本要固定等 3 秒加一次请求
+            if (ban.games.has(forum.name)) {
+                message += `${forum.name}：已设置不签这个游戏，跳过\n`
+                continue
+            }
             // 计数桶比版块少一个，下面 allSign[forum.name].x++ 就会抛
             // 「Cannot read properties of undefined」并打断整个签到任务
             // （06:15 那次就是这样：星布谷地的桶没跟上，所有账号一个都没签成）。
             // 这里按需补桶，以后再新版块也不会因为漏加桶而崩
             if (this.allSign && !this.allSign[forum.name]) {
-                this.allSign[forum.name] = { bindGame: 0, sign: 0, isSign: 0, error: 0 }
+                this.allSign[forum.name] = { bindGame: 0, sign: 0, isSign: 0, error: 0, skip: 0 }
             }
             let res
             try {
@@ -419,9 +445,22 @@ export default class user {
                     await utils.randomSleepAsync()
                     continue;
                 }
-                message += `${forum.name}共计${res?.data?.list.length}个账号\n`;
+                // 这个游戏下被设成不签的角色，在发状态查询前就跳过：状态、奖励、签到三笔请求全省
+                const bannedUid = ban.uids.get(forum.name)
+                const bannedCount = bannedUid
+                    ? res.data.list.filter(x => bannedUid.has(String(x.game_uid))).length
+                    : 0
+                message += `${forum.name}共计${res?.data?.list.length}个账号` +
+                    (bannedCount ? `（其中 ${bannedCount} 个已设置不签）` : "") + `\n`;
 
                 for (let item of res?.data?.list) {
+                    if (bannedUid?.has(String(item.game_uid))) {
+                        if (this.allSign) {
+                            this.allSign[forum.name].skip++
+                        }
+                        message += `${item.nickname}-${item.game_uid}：已设置不签，跳过\n`
+                        continue
+                    }
                     let data = Object.assign({}, forum, item)
                     item.is_sign = true;
                     item.upName = forum.name
@@ -1032,6 +1071,8 @@ export default class user {
                     for (let item of this.findModel) {
                         msg +=
                             `**${item}**\n已签：${this[item].isSign}\n签到成功：${this[item].sign}\n未绑定信息：${this[item].bindGame}\n签到失败异常：${this[item].error}\n`
+                        // 只有真的设置过不签才多印这一行，没设置的账号汇总仍是原来的四行
+                        if (this[item].skip) msg += `已跳过：${this[item].skip}\n`
                     }
                     if (this.dead.length) {
                         const cleanedSet = new Set(this.deadCleaned.map(String))
@@ -1056,7 +1097,7 @@ export default class user {
             }
             // 桶按同一份名单建，推送的版块和实际统计的版块不会各说各话
             for (let name of signModels) {
-                this.allSign[name] = { bindGame: 0, sign: 0, isSign: 0, error: 0 }
+                this.allSign[name] = { bindGame: 0, sign: 0, isSign: 0, error: 0, skip: 0 }
             }
             for (let qq of userIdkeys) {
                 // 每处理完一个就减一，重复触发时能看到真实剩余数

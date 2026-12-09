@@ -5,7 +5,7 @@ import { versionInfo, help } from "./help.js"
 import { Note, DailyNoteTask, Note_appoint, noteTask, pokeNote } from "./Note.js"
 import { rule as adminRule, sysCfg, updateTemp, updateMiaoPlugin, testPrivate } from "./admin.js"
 import { rule as userRule, delSign, updCookie, userInfo, gclog, mytoken, gcPaylog, bindStoken, bindLogin_ticket, cloudToken } from "./user.js"
-import { rule as signRule, sign, bbsSign, cloudSign, seach, cookiesDocHelp, signTask } from "./sign.js"
+import { rule as signRule, sign, bbsSign, cloudSign, seach, cookiesDocHelp, signTask, signBan } from "./sign.js"
 import { rule as topupLoginRule, qrCodeLogin, UserPassMsg } from "./mhyTopUpLogin.js"
 import { rule as redeemRule, redeemCodeCmd, redeemAutoTask } from "./redeem.js"
 import { pushMessage } from "../model/push.js"
@@ -33,6 +33,7 @@ export {
   cloudToken,
   Note_appoint,
   signTask,
+  signBan,
   pokeNote,
   cookiesDocHelp,
   sysCfg,

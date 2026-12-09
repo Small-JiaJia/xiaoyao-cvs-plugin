@@ -58,41 +58,57 @@ const PUSH_BOOLS = new Set([
 
 const toBool = v => v === true || v === "true" || v === 1 || v === "1"
 
-/** 8 个渠道：字段名与 push.js 的 enableXxx 一一对应 */
+/** 8 个渠道：字段名与 push.js 的 enableXxx 一一对应；credential 是面板上显示的凭据类型 */
 const CHANNELS = [
   {
-    label: "企业微信", flag: "enableWecom", field: "wecom",
-    hint: "群聊右上角 → 群机器人 → 添加机器人 → 复制 Webhook，填 ?key= 后面那串"
+    label: "企业微信", flag: "enableWecom", field: "wecom", credential: "Webhook",
+    hint: "群聊右上角 → 群机器人 → 添加机器人 → 复制 Webhook，填 ?key= 后面那串，也可直接填完整地址"
   },
   {
-    label: "钉钉", flag: "enableDingtalk", field: "dingtalk",
+    label: "钉钉", flag: "enableDingtalk", field: "dingtalk", credential: "Webhook",
     hint: "群设置 → 智能群助手 → 添加机器人，填完整 Webhook 地址（含 access_token）"
   },
   {
-    label: "PushPlus", flag: "enablePushplus", field: "pushplus",
-    hint: "pushplus.plus 登录后复制 token"
+    label: "PushPlus", flag: "enablePushplus", field: "pushplus", credential: "Token",
+    hint: "pushplus.plus 登录后复制 token，也可填带 ?token= 的完整地址"
   },
   {
-    label: "Server酱", flag: "enableServerchan", field: "serverchan",
-    hint: "sct.ftqq.com 登录后复制 SendKey（SCT 开头）"
+    label: "Server酱", flag: "enableServerchan", field: "serverchan", credential: "SendKey",
+    hint: "sct.ftqq.com 登录后复制 SendKey（SCT 开头），也可填完整地址"
   },
   {
-    label: "Telegram", flag: "enableTelegram", field: "telegram",
+    label: "Telegram", flag: "enableTelegram", field: "telegram", credential: "Bot Token",
     hint: "@BotFather 建 bot 拿 token；chat_id 可用 @userinfobot 查，填在下面那一栏"
   },
   {
-    label: "Bark", flag: "enableBark", field: "bark",
+    label: "Bark", flag: "enableBark", field: "bark", credential: "Key",
     hint: "Bark App 首页那串 key，也可以直接填完整 https://api.day.app/xxx"
   },
   {
-    label: "CoolPush", flag: "enableCoolpush", field: "coolpush",
-    hint: "酷推 cp.xuthus.cc 后台复制 Skey"
+    label: "CoolPush", flag: "enableCoolpush", field: "coolpush", credential: "Skey",
+    hint: "酷推 cp.xuthus.cc 后台复制 Skey，也可填完整地址"
   },
   {
-    label: "Microsoft Teams", flag: "enableTeams", field: "teams",
+    label: "Microsoft Teams", flag: "enableTeams", field: "teams", credential: "Webhook",
     hint: "频道 → 连接器 → Incoming Webhook，填完整地址"
   }
 ]
+
+/**
+ * 游戏签到开关对应 config.yaml 的 signlist（数组，不另存一套字段）。
+ * 名单必须与 defSet/json/mys.json 里 game !== false 的版块一致，
+ * 也与 model/user.js 的 DEFAULT_SIGNLIST 一致。
+ */
+const SIGN_GAMES = ["原神", "崩坏3", "崩坏2", "未定事件簿", "崩坏星穹铁道", "绝区零", "星布谷地"]
+
+/** 一个游戏一个开关，字段名 sign.game.<游戏>，保存时由 setConfigData 收成 signlist */
+function signGameSchemas() {
+  return SIGN_GAMES.map(name => ({
+    field: `sign.game.${name}`,
+    label: name,
+    component: "Switch"
+  }))
+}
 
 /** 渠道开关 + 取值字段，一个渠道一段 */
 function channelSchemas() {
@@ -106,7 +122,7 @@ function channelSchemas() {
     })
     out.push({
       field: `push.${ch.field}`,
-      label: `${ch.label} · 内容`,
+      label: `${ch.label} · ${ch.credential}`,
       component: "Input",
       componentProps: { placeholder: ch.hint }
     })
@@ -183,6 +199,10 @@ export function supportGuoba() {
           bottomHelpMessage: "#使用兑换码 / *使用兑换码 / %使用兑换码。关闭后手动与自动兑换都不可用；自动兑换需用户自行发送对应前缀的 自动兑换码开启",
           component: "Switch"
         },
+        // ---- 游戏签到开关（落到 config.yaml 的 signlist）----
+        // 关掉的游戏连「有没有绑这个游戏」都不查，省一次请求加三秒等待
+        { component: "Divider", label: "游戏签到（关掉的游戏不查询、不签到）" },
+        ...signGameSchemas(),
         // ---- 外部推送（存 config/config.yaml 的 push 段）----
         // 只对主人开放：锅巴面板本身是主人权限，普通用户没有设置入口
         { component: "Divider", label: "外部推送（结果发到微信 / 钉钉 / 手机）" },
@@ -231,6 +251,19 @@ export function supportGuoba() {
           for (const [ key, def ] of Object.entries(PUSH_DEFAULTS)) {
             data[`push.${key}`] = push[key] === undefined ? def : push[key]
           }
+          // 游戏签到开关：signlist 反过来展平成 sign.game.<游戏>
+          const rawSignlist = yamlCfg.signlist
+          let signlist
+          if (Array.isArray(rawSignlist)) signlist = rawSignlist.map(String)
+          // 没配（或写成了空串）时与 user.js 的默认一致：全开
+          else if (rawSignlist === undefined || rawSignlist === null || String(rawSignlist).trim() === "") {
+            signlist = SIGN_GAMES.slice()
+          } else {
+            signlist = String(rawSignlist).split("|").map(s => s.trim()).filter(Boolean)
+          }
+          for (const name of SIGN_GAMES) {
+            data[`sign.game.${name}`] = signlist.includes(name)
+          }
         } catch (e) {
           Bot.logger.error(`[锅巴] 读取 config.yaml 失败：${e.message}`)
         }
@@ -239,11 +272,23 @@ export function supportGuoba() {
       setConfigData(data, { Result }) {
         const jsonPart = {}
         const yamlPart = {}
+        const signPart = {}
         for (let [ key, value ] of Object.entries(data)) {
           // 面板上的 Switch 有时传字符串，先归一，否则 yaml 里会出现 enable: "true"
-          const val = PUSH_BOOLS.has(key) ? toBool(value) : value
-          if (isJsonField(key)) jsonPart[key] = val
+          const isBool = PUSH_BOOLS.has(key) || String(key).startsWith("sign.game.")
+          const val = isBool ? toBool(value) : value
+          if (String(key).startsWith("sign.game.")) signPart[key] = val
+          else if (isJsonField(key)) jsonPart[key] = val
           else yamlPart[key] = val
+        }
+
+        // 七个开关收成一个 signlist 数组再写回，不新增配置字段。
+        // 面板没传到的按开启处理，避免某次只提交了部分字段时被误判成关闭
+        if (Object.keys(signPart).length) {
+          yamlPart.signlist = SIGN_GAMES.filter(name => {
+            const v = signPart[`sign.game.${name}`]
+            return v === undefined ? true : v
+          })
         }
 
         for (let [ keyPath, value ] of Object.entries(jsonPart)) {

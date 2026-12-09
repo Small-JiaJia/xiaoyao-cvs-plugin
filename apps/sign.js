@@ -2,10 +2,20 @@ import moment from "moment"
 import lodash from "lodash"
 import User from "../model/user.js"
 import { Data } from "../components/index.js"
+import { addBan, removeBan, clearBan, formatBan } from "../model/signBan.js"
 const _path = process.cwd()
 let ForumData = Data.readJSON(`${_path}/plugins/xiaoyao-cvs-plugin/defSet/json`, "mys")
 // 游戏签到只认真正的游戏：大别野这类社区版块没有游戏内签到，不进这条指令
 const GameForums = lodash.filter(ForumData, v => v.game !== false)
+// #禁 / #解 后面必须紧跟游戏名（含别名），不能写成 ^#(禁|解) 一刀切：
+// 那样会把 yenai 的 #禁言、#解除禁言 也抢过来，群里禁言就没法用了
+const BAN_GAME_WORDS = [ ...new Set(
+  GameForums.flatMap(v => [ v.name, ...(Array.isArray(v.otherName) ? v.otherName : []) ])
+) ].filter(Boolean)
+const BAN_GAME_REG = BAN_GAME_WORDS
+  .sort((a, b) => b.length - a.length)
+  .map(s => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+  .join("|")
 // 社区版块名（含大别野）：它没有游戏内签到，但有独立的社区版块
 const CommunityBoards = lodash.map(ForumData, "name").join("|")
 export const rule = {
@@ -38,6 +48,18 @@ export const rule = {
     // 不再出现「XX全部签到」那种「全部」既指版块又指账号的写法
     reg: "^#*(全部账号(米游|米游币|云原神)签到|(米社|米游币|云原神)全部签到)$",
     describe: "批量签到（本机全部账号）"
+  },
+  signBan: {
+    // 一个字的写法，不用空格也不用「禁用 / 解禁」四个字
+    // 写法：#禁原神 / #禁原神100185564 / #解原神100185564 / #禁（列表）/ #解全部
+    // 后面必须紧跟游戏名，或只有「#禁」「#解全部」这几种固定形态，
+    // 否则会抢走 yenai 的 #禁言 / #解除禁言
+    // 空格可有可无：#禁原神100185564 和 #禁 原神 100185564 都认，写起来不别扭
+    // 必须写成单个字符串：README / 回归的指令真实性检查是按字符串转 RegExp 解析的，
+    // 拆成多段相加会只抓到第一段，解禁那半边就查不到。第二段要求带游戏名或「全部」，
+    // 所以裸 #解禁 不会命中——那是群管理的解禁，留给 yenai
+    reg: `^#禁(?:用)?\\s*($|列表|${BAN_GAME_REG})|^#解(?:禁)?\\s*(全部|所有|清空|${BAN_GAME_REG})|^#解\\s*$`,
+    describe: "设置某个游戏或角色不参与签到"
   }
 }
 export async function cloudSign(e) {
@@ -84,6 +106,81 @@ export async function signTask(e) {
   }
   return true
 }
+/** 从一段文字里认出游戏名：别名（ys / 崩崩崩 等）也认，长度优先避免「崩坏3」被短别名抢走 */
+function matchGameName(text) {
+  const pool = GameForums
+    .flatMap(f => (Array.isArray(f.otherName) && f.otherName.length ? f.otherName : [f.name])
+      .map(alias => ({ alias: String(alias), name: f.name })))
+    .sort((a, b) => b.alias.length - a.alias.length)
+  const hit = pool.find(x => text.includes(x.alias))
+  return hit ? hit.name : ""
+}
+
+const BAN_TIP = () =>
+  `可选游戏：${GameForums.map(f => f.name).join(" / ")}\n` +
+  `#禁原神　整个游戏都不签\n` +
+  `#禁原神100185564　只这个角色不签\n` +
+  `#解原神100185564　恢复这个角色\n` +
+  `#解原神　恢复整个游戏\n` +
+  `#禁　查看当前设置　·　#解全部　全部清除\n` +
+  `（游戏名后面不空格也行，空格只为了好读）`
+
+/**
+ * 按游戏 / 游戏 uid 设置本账号不参与签到
+ *
+ * 只影响本账号（e.user_id 对应的那份凭据），别人不受影响：
+ * 同一个人不玩某个游戏，不代表同群其他人也不玩。
+ */
+export async function signBan(e) {
+  const userId = e.user_id
+  const body = String(e?.msg || "").replace(/^#+/, "").trim()
+  const isUnban = body.startsWith("解")
+  // 兼容以前的四个字写法，错一个字也不会当没听见
+  const rest = body.replace(/^(禁用|解禁|禁|解)/, "").trim()
+
+  if (!rest) {
+    // 光发「#禁」= 看当前设置，比再记一个「列表」省事
+    if (isUnban) {
+      e.reply(`这条指令要带游戏名。\n${BAN_TIP()}`)
+    } else {
+      e.reply(`当前账号的签到设置：\n${formatBan(userId)}\n\n${BAN_TIP()}`)
+    }
+    return true
+  }
+  if (/^(列表|list)$/i.test(rest)) {
+    e.reply(`当前账号的签到设置：\n${formatBan(userId)}\n\n${BAN_TIP()}`)
+    return true
+  }
+  if (isUnban && /^(全部|所有|清空|clear)$/i.test(rest)) {
+    const r = clearBan(userId)
+    e.reply(r.changed ? "已恢复全部签到" : "当前本来就没有设置不签")
+    return true
+  }
+
+  const game = matchGameName(rest)
+  if (!game) {
+    e.reply(`没认出游戏名。\n${BAN_TIP()}`)
+    return true
+  }
+  const uid = (rest.match(/\d{5,}/) || [])[0]
+
+  if (isUnban) {
+    const r = removeBan(userId, game, uid)
+    e.reply(r.changed
+      ? `已恢复：${game}${uid ? ` 的角色 ${uid}` : ""}照常签到`
+      : `${game}${uid ? ` 的角色 ${uid}` : ""}本来就没有设置不签`)
+    return true
+  }
+
+  const r = addBan(userId, game, uid)
+  e.reply(r.changed
+    ? (uid
+      ? `已设置：${game} 的角色 ${uid} 不签`
+      : `已设置：${game} 整个游戏不签（连绑定都不查）`)
+    : "这项设置本来就在，无需重复添加")
+  return true
+}
+
 export async function cookiesDocHelp(e) {
   let user = new User(e)
   e.reply(`【${e.msg.replace(/帮助|教程|绑定/g, "")}帮助】${await user.docHelp(e.msg)}`)
