@@ -192,7 +192,7 @@ export function supportGuoba() {
           bottomHelpMessage: "#使用兑换码 / *使用兑换码 / %使用兑换码。关闭后手动与自动兑换都不可用；自动兑换需用户自行发送对应前缀的 自动兑换码开启",
           component: "Switch"
         },
-        // ---- 游戏签到开关（落到 config.yaml 的 signlist）----
+        // ---- 游戏签到开关（落到 config.yaml 的 signGames，旧 signlist 仍兼容）----
         // 关掉的游戏连「有没有绑这个游戏」都不查，省一次请求加三秒等待
         { component: "Divider", label: "游戏签到（关掉的游戏不查询、不签到）" },
         ...signGameSchemas(),

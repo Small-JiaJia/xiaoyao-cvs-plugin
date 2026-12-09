@@ -452,10 +452,25 @@ class GsCfg {
 }
 
 /**
- * 参与游戏内签到的游戏清单（单一数据源）
- * 名称必须与 defSet/json/mys.json 里 game !== false 的版块一致。
+ * 参与游戏内签到的游戏清单
+ *
+ * 直接从 defSet/json/mys.json 派生出「game !== false 的版块」，
+ * 以前这里、锅巴面板、配置默认值各抄一份，版本更新加游戏时漏改一处就少签一个。
+ * 顺序跟随 json，面板里显示的顺序也一致。
  */
-export const SIGN_GAMES = ["原神", "崩坏3", "崩坏2", "未定事件簿", "崩坏星穹铁道", "绝区零", "星布谷地"]
+function readSignGames() {
+  try {
+    const list = JSON.parse(fs.readFileSync(new URL("../defSet/json/mys.json", import.meta.url), "utf8"))
+      .filter(v => v && v.game !== false && v.name)
+      .map(v => String(v.name))
+    if (list.length) return list
+  } catch (error) {
+    Bot.logger.error(`[游戏清单] 读取 defSet/json/mys.json 失败，使用内置清单：${error.message}`)
+  }
+  // json 缺失或读坏时的兜底，保证签到的游戏集合不会变成空
+  return ["原神", "崩坏3", "崩坏2", "未定事件簿", "崩坏星穹铁道", "绝区零", "星布谷地"]
+}
+export const SIGN_GAMES = readSignGames()
 
 /**
  * 解析本轮要签的游戏。
