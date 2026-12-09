@@ -1,5 +1,5 @@
 import { Cfg } from "./components/index.js"
-import gsCfg from "./model/gsCfg.js"
+import gsCfg, { SIGN_GAMES, resolveEnabledGames } from "./model/gsCfg.js"
 
 /**
  *  支持锅巴
@@ -94,14 +94,7 @@ const CHANNELS = [
   }
 ]
 
-/**
- * 游戏签到开关对应 config.yaml 的 signlist（数组，不另存一套字段）。
- * 名单必须与 defSet/json/mys.json 里 game !== false 的版块一致，
- * 也与 model/user.js 的 DEFAULT_SIGNLIST 一致。
- */
-const SIGN_GAMES = ["原神", "崩坏3", "崩坏2", "未定事件簿", "崩坏星穹铁道", "绝区零", "星布谷地"]
-
-/** 一个游戏一个开关，字段名 sign.game.<游戏>，保存时由 setConfigData 收成 signlist */
+/** 一个游戏一个开关，字段名 sign.game.<游戏>，保存时由 setConfigData 写回 signGames */
 function signGameSchemas() {
   return SIGN_GAMES.map(name => ({
     field: `sign.game.${name}`,
@@ -251,18 +244,10 @@ export function supportGuoba() {
           for (const [ key, def ] of Object.entries(PUSH_DEFAULTS)) {
             data[`push.${key}`] = push[key] === undefined ? def : push[key]
           }
-          // 游戏签到开关：signlist 反过来展平成 sign.game.<游戏>
-          const rawSignlist = yamlCfg.signlist
-          let signlist
-          if (Array.isArray(rawSignlist)) signlist = rawSignlist.map(String)
-          // 没配（或写成了空串）时与 user.js 的默认一致：全开
-          else if (rawSignlist === undefined || rawSignlist === null || String(rawSignlist).trim() === "") {
-            signlist = SIGN_GAMES.slice()
-          } else {
-            signlist = String(rawSignlist).split("|").map(s => s.trim()).filter(Boolean)
-          }
+          // 游戏签到开关：从 signGames 展开，旧配置的 signlist 会自动兼容
+          const enabled = resolveEnabledGames(yamlCfg)
           for (const name of SIGN_GAMES) {
-            data[`sign.game.${name}`] = signlist.includes(name)
+            data[`sign.game.${name}`] = enabled.includes(name)
           }
         } catch (e) {
           Bot.logger.error(`[锅巴] 读取 config.yaml 失败：${e.message}`)
@@ -282,13 +267,19 @@ export function supportGuoba() {
           else yamlPart[key] = val
         }
 
-        // 七个开关收成一个 signlist 数组再写回，不新增配置字段。
-        // 面板没传到的按开启处理，避免某次只提交了部分字段时被误判成关闭
+        // 七个开关写成 signGames；signlist 同步一份镜像，旧版本或手改旧字段仍可用
         if (Object.keys(signPart).length) {
-          yamlPart.signlist = SIGN_GAMES.filter(name => {
+          // 面板没传到的开关按当前配置保留，不因为一次部分提交把别的游戏关掉
+          const current = new Set(resolveEnabledGames(
+            gsCfg.getfileYaml(`./plugins/xiaoyao-cvs-plugin/config/`, "config") || {}
+          ))
+          const signGames = {}
+          for (const name of SIGN_GAMES) {
             const v = signPart[`sign.game.${name}`]
-            return v === undefined ? true : v
-          })
+            signGames[name] = v === undefined ? current.has(name) : v
+          }
+          yamlPart.signGames = signGames
+          yamlPart.signlist = SIGN_GAMES.filter(name => signGames[name])
         }
 
         for (let [ keyPath, value ] of Object.entries(jsonPart)) {

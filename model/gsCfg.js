@@ -451,4 +451,35 @@ class GsCfg {
   }
 }
 
+/**
+ * 参与游戏内签到的游戏清单（单一数据源）
+ * 名称必须与 defSet/json/mys.json 里 game !== false 的版块一致。
+ */
+export const SIGN_GAMES = ["原神", "崩坏3", "崩坏2", "未定事件簿", "崩坏星穹铁道", "绝区零", "星布谷地"]
+
+/**
+ * 解析本轮要签的游戏。
+ * 默认全关：signGames 里只有明确写 true 的才参与，缺失的 key 视为关闭。
+ * 旧格式 signlist 仍兼容：有内容就按内容启用（数组或「原神|崩坏3」），
+ * 缺失/空串也按全关处理。
+ */
+export function resolveEnabledGames(cfg = {}) {
+  const games = cfg?.signGames
+  if (games && typeof games === "object" && !Array.isArray(games)) {
+    return SIGN_GAMES.filter(name => {
+      const v = games[name]
+      return v === true || /^true$/i.test(String(v ?? "").trim())
+    })
+  }
+  const raw = cfg?.signlist
+  if (Array.isArray(raw)) {
+    const list = raw.map(v => String(v))
+    return SIGN_GAMES.filter(name => list.includes(name))
+  }
+  const text = String(raw ?? "").trim()
+  if (!text) return []
+  const list = text.split("|").map(s => s.trim()).filter(Boolean)
+  return SIGN_GAMES.filter(name => list.includes(name))
+}
+
 export default new GsCfg()

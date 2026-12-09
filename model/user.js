@@ -3,7 +3,7 @@ import miHoYoApi from "../model/mys/mihoyoApi.js"
 import fs from 'node:fs'
 import lodash from 'lodash'
 import utils from '../model/mys/utils.js';
-import gsCfg from './gsCfg.js';
+import gsCfg, { resolveEnabledGames } from './gsCfg.js';
 import {
     isV3
 } from '../components/Changelog.js';
@@ -20,8 +20,6 @@ import { getBan } from './signBan.js'
 const _path = process.cwd();
 const plugin = "xiaoyao-cvs-plugin"
 const nameData = ["原神", "崩坏3", "崩坏2", "未定事件簿", "星布谷地"];
-/** signlist 完全没配时的默认值：全部游戏都签 */
-const DEFAULT_SIGNLIST = ["原神", "崩坏3", "崩坏2", "未定事件簿", "崩坏星穹铁道", "绝区零", "星布谷地"];
 
 /**
  * 扫码登录 / stoken 绑定时需要查询角色列表的游戏。
@@ -267,22 +265,8 @@ export default class user {
         Data.createDir("", this.yunPath, false)
         this.ForumData = Data.readJSON(`${_path}/plugins/xiaoyao-cvs-plugin/defSet/json`, "mys")
         this.configSign = gsCfg.getfileYaml(`${_path}/plugins/xiaoyao-cvs-plugin/config/`, "config");
-        // signlist 统一成数组再用：配置里写成「原神|崩坏3」这种竖线串时，
-        // 按字符串处理会按字拆开，签到汇总会一段都不剩
-        const rawSignlist = this.configSign.signlist
-        if (Array.isArray(rawSignlist)) {
-            // 显式数组一律尊重——包括面板上把游戏开关全关后写出的 []，
-            // 以前这里见到空数组就回落到默认全开，用户关了等于没关
-            this.configSign.signlist = rawSignlist.map(v => String(v))
-        } else {
-            const text = String(rawSignlist ?? "").trim()
-            this.configSign.signlist = text
-                ? text.split("|").map(s => s.trim()).filter(Boolean)
-                : DEFAULT_SIGNLIST.slice()
-            if (!this.configSign.signlist.length) {
-                this.configSign.signlist = DEFAULT_SIGNLIST.slice()
-            }
-        }
+        // 游戏签到开关：新格式 signGames 优先，旧配置 signlist 自动兼容
+        this.configSign.signlist = resolveEnabledGames(this.configSign)
         this.getToken = this.configSign.getToken || ''
         this.getyunToken(this.e)
     }
@@ -307,7 +291,7 @@ export default class user {
                 "今日剩余可获取": mysres.data.can_get_points
             }
         }
-        let resSign = await this.multiSign(this.ForumData);
+        let resSign = await this.multiSign(this.ForumData, false, true);
         if (resSign?.upData) {
             for (let item of resSign?.upData) {
                 let num = lodash.random(0, 9999);
@@ -370,12 +354,13 @@ export default class user {
         }
     }
 
-    async multiSign(forumData, isCk = false) {
+    async multiSign(forumData, isCk = false, queryOnly = false) {
         let upData = [],
             message = '';
         // 全部游戏都被关掉时，定时任务每个账号都会走到这里。
-        // 只在手动签到（没有 allSign）时回一句，批量场景静默，免得刷一屏同样的提示
-        if (!this.configSign.signlist.length) {
+        // 只在手动签到（没有 allSign）时回一句，批量场景静默，免得刷一屏同样的提示。
+        // 查询模式不受开关影响：全关也要能看各游戏今天签没签
+        if (!queryOnly && !this.configSign.signlist.length) {
             return {
                 message: this.allSign ? "" : "所有游戏的签到都已关闭（锅巴面板「游戏签到」里可以重新打开）",
                 upData
@@ -391,7 +376,7 @@ export default class user {
             if (forum.game === false) {
                 continue;
             }
-            if (!(this.configSign.signlist.includes(forum.name))) {
+            if (!queryOnly && !(this.configSign.signlist.includes(forum.name))) {
                 continue;
             }
             // 整个游戏都设成不签：连 userGameInfo 都不查。
@@ -488,6 +473,27 @@ export default class user {
                     if (res?.retcode === -500007) {
                         Bot.logger.warn(`[签到]${forum.name} 返回 -500007（${res?.message || "维护中"}），跳过`)
                         message += `${item.nickname}-${item.game_uid}：活动维护中，暂不可签到\n`
+                        continue
+                    }
+                    // 查询模式：只读状态和奖励，绝不发签到请求，也不写签到缓存
+                    if (queryOnly) {
+                        if (!res || res.retcode !== 0 || !res.data) {
+                            message += `${item.nickname}-${item.game_uid}：状态查询失败（${res?.message || "接口无响应"}）\n`
+                            await utils.randomSleepAsync()
+                            continue
+                        }
+                        item.total_sign_day = res.data.total_sign_day
+                        item.is_sign = !!res.data.is_sign
+                        item.awards = item.is_sign
+                            ? await signAwardText(forum.name, item.total_sign_day, async () => {
+                                const h = await this.getData("home", data, false)
+                                return h?.data?.awards
+                            })
+                            : ""
+                        message += `${item.nickname}-${item.game_uid}：今日${item.is_sign ? "已签到" : "未签到"}` +
+                            (item.awards ? `，奖励：${item.awards}` : "") + "\n"
+                        upData.push(item)
+                        await utils.randomSleepAsync()
                         continue
                     }
                     item.total_sign_day = res?.data?.total_sign_day
