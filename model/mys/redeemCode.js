@@ -15,6 +15,10 @@ export const REDEEM_GAMES = {
     key: "gs",
     name: "原神",
     biz: "hk4e_cn",
+    /** 国际服从不认 cn 这套 biz，必须换成 global，否则固定 -1048 */
+    osbiz: "hk4e_global",
+    /** 国际服兑换网关：Hyl 路径，只认 cookie，不需要 DS */
+    hylHosts: ["https://sg-hk4e-api.hoyolab.com", "https://public-operation-hk4e.hoyolab.com"],
     host: "https://hk4e-api.mihoyo.com",
     // 两套域名响应结构完全一致，主网关不可用时换另一套
     hosts: ["https://hk4e-api.mihoyo.com", "https://public-operation-hk4e.mihoyo.com"],
@@ -29,6 +33,8 @@ export const REDEEM_GAMES = {
     key: "sr",
     name: "星铁",
     biz: "hkrpg_cn",
+    osbiz: "hkrpg_global",
+    hylHosts: ["https://sg-hkrpg-api.hoyolab.com", "https://public-operation-hkrpg.hoyolab.com"],
     /**
      * hkrpg-api 是现在的主力网关。
      * public-operation-hkrpg 自 2026-12 起对部分出口 IP 固定回 HTTP 429，
@@ -44,6 +50,8 @@ export const REDEEM_GAMES = {
     key: "zzz",
     name: "绝区零",
     biz: "nap_cn",
+    osbiz: "nap_global",
+    hylHosts: ["https://public-operation-nap.hoyolab.com"],
     host: "https://public-operation-nap.mihoyo.com",
     hosts: ["https://public-operation-nap.mihoyo.com"],
     official: "152039148",
@@ -73,6 +81,45 @@ const UA_BBS = "Mozilla/5.0 (Linux; Android 13; PJZ110) AppleWebKit/537.36 (KHTM
 /** 指令前缀 → 游戏。沿用 xhh-TL 的约定，# 原神 / * 星铁 / % 绝区零 */
 export const PREFIX_GAME = { "#": "gs", "*": "sr", "%": "zzz" }
 
+/**
+ * 国际服 uid 前缀 → 区服
+ *
+ * 国服 uid 是 9 位（前缀 1/2 官服、5 B 服），国际服是 9 位但前缀 6/7/8/9/18。
+ * 绝区零两者都是「数字位数不同」：国服 9 位，国际服 10 位，再用 10/15/13/17 分区。
+ * 这份表只用来「判断是不是国际服」和「角色接口失败时兜底区服」，
+ * 正常路径的 region 一律以 getRoles 返回的真实值为准。
+ */
+const OS_PREFIX_REGION = {
+  gs: { 6: "os_usa", 7: "os_euro", 8: "os_asia", 18: "os_asia", 9: "os_cht" },
+  sr: {
+    6: "prod_official_usa",
+    7: "prod_official_euro",
+    8: "prod_official_asia",
+    18: "prod_official_asia",
+    9: "prod_official_cht"
+  },
+  zzz: { 10: "prod_gf_us", 15: "prod_gf_eu", 13: "prod_gf_jp", 17: "prod_gf_sg" }
+}
+
+/** uid 前缀（去掉后 8 位角色序号） */
+function uidPrefix(uid) {
+  const s = String(uid ?? "")
+  return s.length > 8 ? s.slice(0, s.length - 8) : ""
+}
+
+/** 这个 uid 是不是国际服角色。星布谷地没有国际服，恒为 false */
+export function isOverseasUid(uid, game) {
+  return !!OS_PREFIX_REGION[game]?.[uidPrefix(uid)]
+}
+
+/** 由 uid 推国际服区服，推不出来返回空串 */
+export function osRegion(uid, game) {
+  return OS_PREFIX_REGION[game]?.[uidPrefix(uid)] || ""
+}
+
+/** 凭据无效（国际服凭据在国服域名上也会回这几个） */
+const CRED_MISS = new Set([-100, -1033, -1071])
+
 /** 兑换码收录多久内还算有效（秒）。收录时间不等于有效期，最终以兑换接口为准 */
 export const SEEN_TTL = 7 * 24 * 3600
 
@@ -93,6 +140,7 @@ export const CODE_MESSAGES = {
   "-2001": "兑换码不存在或已失效",
   "-2003": "无效的兑换码",
   "-2004": "兑换码已过期",
+  "-1065": "兑换码无效或不存在",
   "-2011": "该兑换码已被使用",
   "-2016": "兑换冷却中，请稍后再试",
   "-2017": "该兑换码兑换次数已达上限",
@@ -100,6 +148,7 @@ export const CODE_MESSAGES = {
   "-2019": "角色等级不足，无法兑换",
   "-2020": "该角色不存在，请检查绑定账号",
   "-2021": "该渠道服无法兑换此兑换码",
+  "-1048": "兑换网关不匹配（游戏 / 区服和这个码对不上）",
   "-1071": "登录状态失效，请重新发送 #扫码绑定",
   "-1033": "登录状态失效，请重新发送 #扫码绑定",
   "-100": "登录状态失效，请重新发送 #扫码绑定",
@@ -575,16 +624,22 @@ export async function getAutoCodes(game) {
  *
  * 官方源这里传 useHint=false：后台冷却（没开播、疑似结束）是给自动轮询省请求的，
  * 用户主动要码时一律现探，否则会出现「直播刚放码、用户却拿不到」的怪事。
+ *
+ * overseas=true 时**只取社区码表**：国服前瞻码是中文短语，拿去国际服兑固定 -2001，
+ * 白等一轮冷却还一整批失败；国际服能用的码（THEWORLDSHELOVES、GENSHINGIFT 这类）
+ * 本来就是英文/全球通用，社区表里就有。
  */
-export async function getCodes(game) {
-  return cached(`codes:${game}`, async () => {
+export async function getCodes(game, { overseas = false } = {}) {
+  return cached(`codes:${game}${overseas ? ":global" : ""}`, async () => {
     const rows = []
     let available = 0
     const idle = []
-    const sources = [
-      ["官方", () => officialCodes(game, { useHint: false })],
-      ["社区", communityCodes]
-    ]
+    const sources = overseas
+      ? [["社区", communityCodes]]
+      : [
+        ["官方", () => officialCodes(game, { useHint: false })],
+        ["社区", communityCodes]
+      ]
     for (const [label, fn] of sources) {
       try {
         rows.push(...await fn(game))
@@ -610,18 +665,46 @@ export async function getCodes(game) {
  * 兑换接口要的是 uid + region，所以这里必须拿真实角色列表，
  * 不能用本地记着的 uid 顶替：一个账号在同一游戏下可能有多个区服角色。
  * 走米游社的 getUserGameRolesByCookie，与签到用的是同一份 cookie。
+ *
+ * 国服与国际服是两套 biz，同一份凭据只会落在一套里：
+ * 先按国服 biz 查，查不到（空列表）再按 global biz 查一次。
+ * 国际服账号的凭据在国服域名上也可能直接被判「未登录」，
+ * 所以 -100/-1033/-1071 也补一次国际服查询，不能就此断定凭据失效。
  */
 export async function getRoles(game, cookie) {
   const g = REDEEM_GAMES[game]
+  const cn = await fetchRoles(game, g.biz, cookie)
+
+  if (cn.retcode !== 0) {
+    if (!g.osbiz || !CRED_MISS.has(cn.retcode)) return { retcode: cn.retcode, roles: [], overseas: false }
+    const os = await fetchRoles(game, g.osbiz, cookie)
+    if (os.retcode === 0) return { retcode: 0, roles: os.roles, overseas: true }
+    return { retcode: cn.retcode, roles: [], overseas: false }
+  }
+
+  if (cn.roles.length) return { retcode: 0, roles: cn.roles, overseas: false }
+  // 国服无角色、又没有国际服配置（星布谷地）时，就是真的没有角色
+  if (!g.osbiz) return { retcode: 0, roles: [], overseas: false }
+
+  const os = await fetchRoles(game, g.osbiz, cookie)
+  if (os.retcode !== 0) return { retcode: os.retcode, roles: [], overseas: true }
+  return { retcode: 0, roles: os.roles, overseas: true }
+}
+
+/** 按指定 biz 拉一次角色列表 */
+async function fetchRoles(game, biz, cookie) {
   const data = await requestJson(
-    `https://api-takumi.mihoyo.com/binding/api/getUserGameRolesByCookie?game_biz=${g.biz}`,
+    `https://api-takumi.mihoyo.com/binding/api/getUserGameRolesByCookie?game_biz=${biz}`,
     { headers: { Cookie: cookie } }
   )
   if (data.retcode !== 0) return { retcode: data.retcode, roles: [] }
   if (!Array.isArray(data.data?.list)) throw new Error("角色列表结构异常")
   return {
     retcode: 0,
-    roles: data.data.list.filter(r => r.game_biz === g.biz && r.game_uid && r.region)
+    roles: data.data.list
+      // 国际服角色的 game_biz 是 xxx_global，这里的 biz 参数就是本次查询用的那套
+      .filter(r => r.game_biz === biz && r.game_uid && r.region)
+      .map(r => ({ ...r, biz }))
   }
 }
 
@@ -680,11 +763,63 @@ async function exchangeHyg(g, role, cookie, code) {
 }
 
 /**
+ * 国际服兑换网关的请求头
+ *
+ * Hoyolab 的 webExchangeCdkeyHyl 只认 cookie，**不校验 DS**（实测无 DS 仍返回 -1071
+ * 而不是 -10001），所以不必像国服那样算签名。UA / client_type 按国际服 App 的形态给，
+ * 免得被当成网页来源额外弹验证。
+ */
+function osHeaders(cookie) {
+  return {
+    Cookie: cookie,
+    "User-Agent": "Mozilla/5.0 (Linux; Android 11; J9110 Build/55.2.A.4.332; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/124.0.6367.179 Mobile Safari/537.36 miHoYoBBSOversea/2.55.0",
+    "x-rpc-app_version": "2.55.0",
+    "x-rpc-client_type": "2",
+    Accept: "application/json",
+    "Accept-Language": "zh-CN,zh;q=0.9",
+    Referer: "https://act.hoyolab.com/"
+  }
+}
+
+/** 国际服兑换查询串：game_biz 用 global，region 由角色列表给出 */
+function hylQuery(g, role, code) {
+  return new URLSearchParams({
+    cdkey: code,
+    game_biz: g.osbiz,
+    lang: "zh-cn",
+    region: role.region,
+    t: String(Date.now()),
+    uid: String(role.game_uid)
+  })
+}
+
+/** 国际服：多套 Hyl 网关轮询，业务 retcode 直接返回 */
+async function redeemOverseas(g, role, cookie, code) {
+  const failures = []
+  for (const host of g.hylHosts || []) {
+    let data
+    try {
+      data = await requestJson(`${host}/common/apicdkey/api/webExchangeCdkeyHyl?${hylQuery(g, role, code)}`, {
+        headers: osHeaders(cookie)
+      })
+    } catch (err) {
+      failures.push(`${new URL(host).host}：${err.message}`)
+      Bot.logger.mark(`[兑换码] ${g.key}(国际服) 网关不可用（${err.message}），换下一个：${host}`)
+      continue
+    }
+    if (typeof data.retcode !== "number") throw new Error("兑换结果缺少 retcode")
+    return toResult(g.key, role, code, data)
+  }
+  throw new Error(`所有兑换网关均不可用（${failures.join("；")}）`)
+}
+
+/**
  * 兑换一个码
  *
  * 三个老游戏各用自己的 operation 域名，路径都是 /common/apicdkey/api/webExchangeCdkey；
  * 星布谷地单独一套（hyg-sdk + POST Risk），见 exchangeHyg。
- * 国际服是另一套（hoyolab 域名 + *CdkeyHyl 路径），插件不处理。
+ * 国际服是另一套（hoyolab 域名 + Hyl 路径 + global biz），见 redeemOverseas；
+ * 角色是国服还是国际服由 role.biz（即 getRoles 用的那套 biz）决定。
  */
 export async function redeemCode(game, role, cookie, code) {
   const g = REDEEM_GAMES[game]
@@ -694,6 +829,12 @@ export async function redeemCode(game, role, cookie, code) {
     const data = await exchangeHyg(g, role, cookie, code)
     if (typeof data.retcode !== "number") throw new Error("兑换结果缺少 retcode")
     return toResult(game, role, code, data)
+  }
+
+  // 国际服角色走 Hoyolab
+  if (/_global$/.test(String(role?.biz || ""))) {
+    if (!g.osbiz || !g.hylHosts?.length) throw new Error("该游戏没有国际服兑换通道")
+    return redeemOverseas(g, role, cookie, code)
   }
 
   // 同一游戏可能挂着两套域名。429 / 5xx / 超时只说明这套网关不行，

@@ -12,7 +12,8 @@ import {
   isTerminal,
   isIdleError,
   idleReason,
-  idleKind
+  idleKind,
+  isOverseasUid
 } from "../model/mys/redeemCode.js"
 import { pushMessage } from "../model/push.js"
 import { getOrm } from "../model/mys/orm.js"
@@ -38,6 +39,9 @@ const sleep = ms => new Promise(r => setTimeout(r, ms))
 
 /** 同一用户同一游戏的兑换进行中标记，避免连点重复发起 */
 const inflight = new Set()
+
+/** 已经提示过「国际服不支持自动兑换」的账号，避免自动任务每轮刷同一条日志 */
+const osSkipWarned = new Set()
 
 /**
  * 每个游戏上次记录过的「暂时没码」状态
@@ -180,6 +184,20 @@ async function getRedeemCookie(e, user) {
 }
 
 /**
+ * 绑定的角色是不是国际服
+ *
+ * 只按 uid 前缀判断，不发请求：用于「取哪套码源」「能不能开自动兑换」
+ * 这种还没查角色就得先决定的事。真正的兑换分支看 role.biz（getRoles 用的 biz）。
+ */
+function boundOverseas(e, game) {
+  try {
+    return isOverseasUid(e?.user?.getUid?.(game), game)
+  } catch {
+    return false
+  }
+}
+
+/**
  * 查角色失败时给用户的话
  *
  * 和签到的 failKind 分档保持一致：只有 -100 是真凭据失效，
@@ -188,7 +206,7 @@ async function getRedeemCookie(e, user) {
 function roleErrorText(retcode) {
   const RISK_CODES = [ 1034, 5003, 10035, 10041 ]
   const LIMIT_CODES = [ 10101, 10102 ]
-  if (retcode === -100) return "登录状态失效，请重新发送 #扫码绑定"
+  if (retcode === -100 || retcode === -1071 || retcode === -1033) return "登录状态失效，请重新发送 #扫码绑定"
   if (RISK_CODES.includes(retcode)) return `米游社要求安全验证（retcode:${retcode}），请稍后再试`
   if (LIMIT_CODES.includes(retcode)) return "米游社今日查询次数已达上限，请明天再试"
   return `查询角色失败（retcode:${retcode}）`
@@ -284,6 +302,10 @@ export async function redeemCodeCmd(e) {
           `${prefix}一键使用兑换码 码1 码2：顺手把新码存进码文件再一起试`)
       }
       lines.push(`前缀：# 原神、* 星铁、% 绝区零；星布谷地还没有符号前缀，写成 #星布谷地使用兑换码`)
+      // 星布谷地没有国际服，别在它的用法里提这一句
+      if (game.osbiz) {
+        lines.push(`国服 / 国际服按绑定的 UID 自动识别；国际服只能手动贴码，没有官方前瞻码源`)
+      }
       if (cmd.game === "hyg") {
         lines.push(`码文件在 data/redeem/codes-hyg.txt，一行一个码，# 后面可以写备注`)
       }
@@ -307,6 +329,15 @@ export async function redeemCodeCmd(e) {
         await reply(
           `${game.name}没有可自动获取的兑换码（官方不发前瞻预告帖），只能手动兑换：\n` +
           `${prefix}使用兑换码 你的码`
+        )
+        return true
+      }
+      // 自动兑换只跑国服：官方前瞻码只有国服这一套源，国际服的码要和区服匹配，
+      // 拿国服的中文前瞻码去打国际服接口只会整批 -2001，开了也永远兑不上
+      if (boundOverseas(e, cmd.game)) {
+        await reply(
+          `${game.name}自动兑换码只支持国服账号（官方前瞻码只有国服源）。\n` +
+          `国际服请手动兑换：${prefix}使用兑换码 你的码`
         )
         return true
       }
@@ -377,6 +408,8 @@ export async function redeemCodeCmd(e) {
     inflight.add(key)
     try {
       let codes = cmd.codes
+      // 国际服没有官方前瞻码源，取码只走社区表（见 getCodes 的 overseas 分支）
+      const overseas = boundOverseas(e, cmd.game)
       // 没有任何码源的游戏（目前只有星布谷地）：不带码时不必去取，
       // 否则用户会收到「可等前瞻直播后再试」这种根本不适用的提示
       if (!codes && !game.official && !game.source) {
@@ -391,7 +424,7 @@ export async function redeemCodeCmd(e) {
       if (!codes) {
         await reply(`正在获取${game.name}近期兑换码，请稍候~`)
         try {
-          codes = (await getCodes(cmd.game)).map(x => x.code)
+          codes = (await getCodes(cmd.game, { overseas })).map(x => x.code)
         } catch (err) {
           if (isIdleError(err)) {
             Bot.logger.mark(`[兑换码] 取码：${idleReason(err)}`)
@@ -404,7 +437,12 @@ export async function redeemCodeCmd(e) {
         }
       }
       if (!codes?.length) {
-        await reply(`暂无近期有效的${game.name}兑换码，可等前瞻直播后再试，或直接发送兑换码~`)
+        await reply(
+          overseas
+            ? `暂无近期收录的${game.name}国际服兑换码，官方发码后直接把码跟在指令后面：\n` +
+              `${prefix}使用兑换码 你的码`
+            : `暂无近期有效的${game.name}兑换码，可等前瞻直播后再试，或直接发送兑换码~`
+        )
         return true
       }
 
@@ -472,7 +510,25 @@ async function exchangeAll({ e, game, cookie, codes, subscription = null, batch 
     return [`该账号下没有${g.name}角色，无需兑换`]
   }
 
-  for (const role of roles) {
+  /**
+   * 自动任务只兑国服
+   *
+   * 国际服的码要和区服匹配，官方前瞻码源也只有国服一套；
+   * 拿国服的中文前瞻码去打国际服接口只会整批 -2001。
+   * 手动 / 一键兑换不做这个过滤，国际服照样能兑自己收集的码。
+   */
+  const targets = subscription ? roles.filter(r => !/_global$/.test(String(r.biz || ""))) : roles
+  if (subscription && !targets.length) {
+    // 自动任务每 10 分钟一轮，这里不要每轮都写一行日志
+    const warnKey = `${game}:${accId || "?"}`
+    if (!osSkipWarned.has(warnKey)) {
+      osSkipWarned.add(warnKey)
+      Bot.logger.mark(`[兑换码] ${game} 该账号是国际服，自动兑换只支持国服，跳过`)
+    }
+    return []
+  }
+
+  for (const role of targets) {
     // 这是「游戏内角色 id」，不是米游社账号 id。原来这个变量叫 ltuid，
     // 读代码的人会以为它就是账号，节流键写成角色粒度也是这么来的
     const gameUid = role.game_uid
