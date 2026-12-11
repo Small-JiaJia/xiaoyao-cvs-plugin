@@ -3,6 +3,15 @@ import * as Apps from "../apps/index.js"
 import { render } from "./render.js"
 import { checkAuth, getMysApi } from "./mys.js"
 
+/**
+ * 插件优先级，数字越小越先执行
+ *
+ * 必须低于 genshin 插件的兑换码规则（priority 1000）：`#兑换码使用XXX` 是对方
+ * 「兑换」按钮的回调写法，两边正则都能命中。只有这里先接管，才能走本插件的
+ * 多角色兑换、账号级节流和批量逻辑；一旦调高，就会被对方先接走，只兑一个角色。
+ */
+const PRIORITY = 50
+
 export class atlas extends plugin {
   constructor(e) {
     let rule = { reg: ".+", fnc: "dispatch" }
@@ -11,7 +20,7 @@ export class atlas extends plugin {
       name: "xiaoyao-cvs-plugin",
       desc: "逍遥插件",
       event: event === "poke" ? "notice.*.poke" : "message",
-      priority: 50,
+      priority: PRIORITY,
       rule: [ rule ]
     })
     Object.defineProperty(rule, "log", {
