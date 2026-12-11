@@ -16,6 +16,8 @@ export const REDEEM_GAMES = {
     name: "原神",
     biz: "hk4e_cn",
     host: "https://hk4e-api.mihoyo.com",
+    // 两套域名响应结构完全一致，主网关不可用时换另一套
+    hosts: ["https://hk4e-api.mihoyo.com", "https://public-operation-hk4e.mihoyo.com"],
     // 官方账号 uid：前瞻直播预告帖发在这个号下，用来反查当前活动的 act_id
     official: "75276539",
     // 社区码表里对应的字段名
@@ -27,7 +29,13 @@ export const REDEEM_GAMES = {
     key: "sr",
     name: "星铁",
     biz: "hkrpg_cn",
-    host: "https://public-operation-hkrpg.mihoyo.com",
+    /**
+     * hkrpg-api 是现在的主力网关。
+     * public-operation-hkrpg 自 2026-12 起对部分出口 IP 固定回 HTTP 429，
+     * 连不通就换另一套，别让整批兑换因为一个域名限流而报「暂时失败」。
+     */
+    host: "https://hkrpg-api.mihoyo.com",
+    hosts: ["https://hkrpg-api.mihoyo.com", "https://public-operation-hkrpg.mihoyo.com"],
     official: "80823548",
     source: "hsr",
     gid: 6
@@ -37,6 +45,7 @@ export const REDEEM_GAMES = {
     name: "绝区零",
     biz: "nap_cn",
     host: "https://public-operation-nap.mihoyo.com",
+    hosts: ["https://public-operation-nap.mihoyo.com"],
     official: "152039148",
     source: "zzz",
     gid: 8
@@ -198,6 +207,30 @@ export async function requestJson(url, options = {}) {
   }
 }
 
+/**
+ * 兑换网关的失败冷却
+ *
+ * 429 / 5xx 这类是网关自己的问题，换一套域名通常就通了，
+ * 但冷却过的网关先排到最后，免得每次都白撞一遍。
+ * 只降级排序、不跳过：万一另一套也不通，还得回来试它。
+ */
+const GATEWAY_COOLDOWN = 5 * 60 * 1000
+const gatewayDownAt = new Map()
+
+function markGatewayDown(host) {
+  gatewayDownAt.set(host, Date.now() + GATEWAY_COOLDOWN)
+}
+
+function isGatewayDown(host) {
+  return (gatewayDownAt.get(host) || 0) > Date.now()
+}
+
+/** 某游戏可用的兑换网关，冷却中的排后面 */
+function gatewayOrder(g) {
+  const list = (g.hosts?.length ? g.hosts : [g.host]).filter(Boolean)
+  return [...list].sort((a, b) => Number(isGatewayDown(a)) - Number(isGatewayDown(b)))
+}
+
 /** 直播活动已结束：本期码发完了，等官方下次发预告帖。这不算码源故障 */
 const LIVE_ENDED = new Set([ -500007, -500012 ])
 
@@ -300,8 +333,50 @@ const liveHint = new Map()
 const PROBE_FAR = 30 * 60000
 /** 本期直播结束后，官方要等好几天才发下一期预告，6 小时探一次足够 */
 const PROBE_ENDED = 6 * 3600 * 1000
+/**
+ * 「疑似本期结束」的单次冷却
+ *
+ * -500007 不只在活动真下线时出现，换期那几分钟、码表还没铺好时也会短暂返回。
+ * 12-11 星铁 4.8 前瞻就是如此：20:00 那一轮被判结束，随后锁 6 小时，
+ * 20:06 放出的码整晚都没兑到。单次信号只压 10 分钟，下一轮照样去探。
+ */
+const PROBE_SUSPECT = 10 * 60000
+/** 连续这么多次「疑似结束」才认定本期真的下线，锁满 6 小时 */
+const END_CONFIRM = 3
+/** 各游戏当前连续「疑似结束」的次数 */
+const endStreak = new Map()
 
-function hintHit(game) {
+/**
+ * 记一次「本期结束」
+ *
+ * hard=true 才算确定：直播确实结束（is_end）且码表真的空了，没有任何可兑的码。
+ * 其余一律当疑似，先给 10 分钟冷却，连续 END_CONFIRM 次才升级成 6 小时。
+ * 不然一次接口抖动就等于整晚放弃。
+ */
+function markEnded(game, hard = false) {
+  if (hard) {
+    endStreak.delete(game)
+    liveHint.set(game, { kind: "ended", nextAt: Date.now() + PROBE_ENDED })
+    return
+  }
+  const n = (endStreak.get(game) || 0) + 1
+  if (n >= END_CONFIRM) {
+    endStreak.delete(game)
+    liveHint.set(game, { kind: "ended", nextAt: Date.now() + PROBE_ENDED })
+    return
+  }
+  endStreak.set(game, n)
+  liveHint.set(game, { kind: "ended", nextAt: Date.now() + PROBE_SUSPECT })
+}
+
+/**
+ * 取码节流
+ *
+ * useHint=false 时完全跳过：节流是给自动轮询省请求的，
+ * 用户主动发 #使用兑换码 本来就该现取，不能被后台任务留下的冷却挡住。
+ */
+function hintHit(game, useHint = true) {
+  if (!useHint) return ""
   const h = liveHint.get(game)
   // nextAt 是「下次该重新探测的时间」：还没到就沿用上次的结论回一句，
   // 省掉抓帖子、查直播、拉码表这三次请求；到点了必须放行去重新探。
@@ -326,8 +401,10 @@ function hintHit(game) {
  * 直播未开始时 remain 为正，此时没有码；活动结束后接口直接返回 -500007。
  * 绝区零的官方号发帖不带 act_id，导航栏也拿不到，这条路径对它实际不可用，
  * 失败时由上层回退到社区源。
+ *
+ * useHint=false 供手动取码使用：跳过一切冷却，直接现探。
  */
-async function officialCodes(game) {
+async function officialCodes(game, { useHint = true } = {}) {
   const g = REDEEM_GAMES[game]
   const now = Math.floor(Date.now() / 1000)
 
@@ -335,7 +412,7 @@ async function officialCodes(game) {
   // 当成「暂时没码」而不是故障，免得自动任务反复报警
   if (!g.official) throw new Error("NoEvent:该游戏没有官方前瞻直播码源")
 
-  const early = hintHit(game)
+  const early = hintHit(game, useHint)
   if (early) throw new Error(early)
 
   let act = ""
@@ -375,10 +452,8 @@ async function officialCodes(game) {
   try {
     live = checkOk(await requestJson("https://api-takumi.mihoyo.com/event/miyolive/index", { headers }))?.live
   } catch (err) {
-    // 这一期的 act_id 已经作废，接下来几天都不会有码，没必要每轮都来问
-    if (/^LiveEnded:/.test(String(err.message))) {
-      liveHint.set(game, { kind: "ended", nextAt: Date.now() + PROBE_ENDED })
-    }
+    // -500007 只压 10 分钟冷却：换期时这一下的抖动很常见，不能当成本期真结束
+    if (/^LiveEnded:/.test(String(err.message))) markEnded(game)
     throw err
   }
   if (!live) throw new Error("直播信息异常")
@@ -415,9 +490,10 @@ async function officialCodes(game) {
       { headers }
     ))
   } catch (err) {
-    // -500007：这一期的活动已经下线，码表也取不到了，可以放下等下一期了
+    // -500007：这一期的活动可能已经下线，但也可能只是换期那几分钟没铺好码表。
+    // 这里一律按「疑似」处理，连续几次都对不上才真的锁 6 小时
     if (ended || /^LiveEnded:/.test(String(err.message))) {
-      liveHint.set(game, { kind: "ended", nextAt: Date.now() + PROBE_ENDED })
+      markEnded(game)
       throw new Error("LiveEnded:本期前瞻直播已结束，等待下一期预告")
     }
     throw err
@@ -438,15 +514,19 @@ async function officialCodes(game) {
       .map(x => Number(x?.to_get_time))
       .filter(t => Number.isFinite(t) && t > now)
       .sort((a, b) => a - b)[0]
-    // 结束后码表还空着，就是本期真的没有可兑码了，别再每 10 分钟探一次
+    // 直播已经结束（is_end）且码表里连「预定放出时间」都没有，本期确实没有可兑码了。
+    // 只有这一种情况算确定结束，可以放下等下一期
     if (ended && !next) {
-      liveHint.set(game, { kind: "ended", nextAt: Date.now() + PROBE_ENDED })
+      markEnded(game, true)
       throw new Error("LiveEnded:本期前瞻直播已结束，等待下一期预告")
     }
     // 每个码都带预定放出时间，到点之前再来也是空的，先记下来省掉这段请求
     if (next) liveHint.set(game, { kind: "waiting", nextAt: next * 1000 - 60000, until: next * 1000 })
     throw new Error(`NoCodeYet:直播未放出兑换码${next ? `，预计 ${new Date(next * 1000).toLocaleString("zh-CN")} 放出` : ""}`)
   }
+
+  // 能取到码说明本期一切正常，把「疑似结束」的计数清零
+  endStreak.delete(game)
 
   return normalizeCodes(
     due.map(x => ({ code: x.code, added_at: Number(x.to_get_time) || created })),
@@ -492,13 +572,20 @@ export async function getAutoCodes(game) {
  * 与 xhh-TL 的做法保持一致——两个源各自能取到什么就都兑，
  * 同一条码在两边都出现时由 normalizeCodes 去重，不会重复兑换。
  * 只要有一个源可用就算成功；两个都挂才抛错。
+ *
+ * 官方源这里传 useHint=false：后台冷却（没开播、疑似结束）是给自动轮询省请求的，
+ * 用户主动要码时一律现探，否则会出现「直播刚放码、用户却拿不到」的怪事。
  */
 export async function getCodes(game) {
   return cached(`codes:${game}`, async () => {
     const rows = []
     let available = 0
     const idle = []
-    for (const [label, fn] of [["官方", officialCodes], ["社区", communityCodes]]) {
+    const sources = [
+      ["官方", () => officialCodes(game, { useHint: false })],
+      ["社区", communityCodes]
+    ]
+    for (const [label, fn] of sources) {
       try {
         rows.push(...await fn(game))
         available++
@@ -601,12 +688,38 @@ async function exchangeHyg(g, role, cookie, code) {
  */
 export async function redeemCode(game, role, cookie, code) {
   const g = REDEEM_GAMES[game]
-  const data = g.style === "hyg"
-    ? await exchangeHyg(g, role, cookie, code)
-    : await requestJson(`${g.host}/common/apicdkey/api/webExchangeCdkey?${cdkeyQuery(g, role, code)}`, {
-      headers: { Cookie: cookie, Referer: "https://webstatic.mihoyo.com/" }
-    })
-  if (typeof data.retcode !== "number") throw new Error("兑换结果缺少 retcode")
+
+  // 星布谷地只有一套网关（POST Risk 入口），单独走
+  if (g.style === "hyg") {
+    const data = await exchangeHyg(g, role, cookie, code)
+    if (typeof data.retcode !== "number") throw new Error("兑换结果缺少 retcode")
+    return toResult(game, role, code, data)
+  }
+
+  // 同一游戏可能挂着两套域名。429 / 5xx / 超时只说明这套网关不行，
+  // 换一套照样能兑；当成「这个码兑不了」判死会把整批码都耽误掉
+  const failures = []
+  for (const host of gatewayOrder(g)) {
+    let data
+    try {
+      data = await requestJson(`${host}/common/apicdkey/api/webExchangeCdkey?${cdkeyQuery(g, role, code)}`, {
+        headers: { Cookie: cookie, Referer: "https://webstatic.mihoyo.com/" }
+      })
+    } catch (err) {
+      markGatewayDown(host)
+      failures.push(`${new URL(host).host}：${err.message}`)
+      Bot.logger.mark(`[兑换码] ${game} 网关不可用（${err.message}），换下一个：${host}`)
+      continue
+    }
+    if (typeof data.retcode !== "number") throw new Error("兑换结果缺少 retcode")
+    return toResult(game, role, code, data)
+  }
+  // 一条都走不通才判失败，把每个网关的原因带上，日志里能直接看出是限流还是超时
+  throw new Error(`所有兑换网关均不可用（${failures.join("；")}）`)
+}
+
+/** 兑换结果统一成 { retcode, msg, stop }，几个网关共用一份 */
+function toResult(game, role, code, data) {
   Bot.logger.mark(`[兑换码] ${game}/${role.game_uid}/${code} retcode=${data.retcode} ${String(data.message || "").slice(0, 120)}`)
   return {
     retcode: data.retcode,

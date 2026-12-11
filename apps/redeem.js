@@ -520,8 +520,12 @@ async function exchangeAll({ e, game, cookie, codes, subscription = null, batch 
       try {
         result = await redeemCode(game, role, cookie, code)
       } catch (err) {
-        Bot.logger.warn(`[兑换码] ${game}/${gameUid}/${code} 请求失败：${err.message}`)
-        result = { retcode: null, msg: "兑换失败，请稍后再试", stop: false }
+        // 网关全被限流 / 超时属于接口问题，不是这个码不行。
+        // 提示里区分开，免得用户以为码已经废了
+        const why = String(err?.message || err)
+        const short = /429/.test(why) ? "兑换网关限流" : /超时|timeout/i.test(why) ? "请求超时" : "兑换接口暂时不通"
+        Bot.logger.mark(`[兑换码] ${game}/${gameUid}/${code} 请求失败：${why}`)
+        result = { retcode: null, msg: `${short}，稍后再试`, stop: false }
       }
       await redis.set(nextKey, String(Date.now() + gap), { EX: 60 })
 
