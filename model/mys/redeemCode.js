@@ -256,6 +256,25 @@ export async function requestJson(url, options = {}) {
   }
 }
 
+/** 官方冷却的重试等待：等 2.6 秒原地补一次 */
+const COOLDOWN_RETRY_MS = 2600
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+/**
+ * 打一次兑换接口
+ *
+ * -2016 是官方自己的兑换冷却（同一账号连发太快），码本身没问题。
+ * 等 2.6 秒再补一次，多数情况就过了；仍失败才把冷却交给上层判失败。
+ */
+async function requestExchange(url, options) {
+  let data = await requestJson(url, options)
+  if (data?.retcode === -2016) {
+    await sleep(COOLDOWN_RETRY_MS)
+    data = await requestJson(url, options)
+  }
+  return data
+}
+
 /**
  * 兑换网关的失败冷却
  *
@@ -742,7 +761,7 @@ function hygHeaders(cookie) {
 async function exchangeHyg(g, role, cookie, code) {
   const headers = hygHeaders(cookie)
   try {
-    const data = await requestJson(`${g.host}/common/apicdkey/api/webExchangeCdkeyRisk`, {
+    const data = await requestExchange(`${g.host}/common/apicdkey/api/webExchangeCdkeyRisk`, {
       method: "POST",
       headers,
       body: JSON.stringify({
@@ -759,7 +778,7 @@ async function exchangeHyg(g, role, cookie, code) {
     // 不让整批兑换因为一个入口异常全废。换错 biz 会回 -1048，那种错误会照常抛给用户
     Bot.logger.warn(`[兑换码] 星布谷地 Risk 入口异常，改走旧 GET：${err.message}`)
   }
-  return requestJson(`${g.host}/common/apicdkey/api/webExchangeCdkey?${cdkeyQuery(g, role, code)}`, { headers })
+  return requestExchange(`${g.host}/common/apicdkey/api/webExchangeCdkey?${cdkeyQuery(g, role, code)}`, { headers })
 }
 
 /**
@@ -796,13 +815,16 @@ function hylQuery(g, role, code) {
 /** 国际服：多套 Hyl 网关轮询，业务 retcode 直接返回 */
 async function redeemOverseas(g, role, cookie, code) {
   const failures = []
-  for (const host of g.hylHosts || []) {
+  // 和国服一样按冷却排序：被限流过的那套先让开，但不清除，全都不可用时还会回来试
+  const hosts = [...(g.hylHosts || [])].sort((a, b) => Number(isGatewayDown(a)) - Number(isGatewayDown(b)))
+  for (const host of hosts) {
     let data
     try {
-      data = await requestJson(`${host}/common/apicdkey/api/webExchangeCdkeyHyl?${hylQuery(g, role, code)}`, {
+      data = await requestExchange(`${host}/common/apicdkey/api/webExchangeCdkeyHyl?${hylQuery(g, role, code)}`, {
         headers: osHeaders(cookie)
       })
     } catch (err) {
+      markGatewayDown(host)
       failures.push(`${new URL(host).host}：${err.message}`)
       Bot.logger.mark(`[兑换码] ${g.key}(国际服) 网关不可用（${err.message}），换下一个：${host}`)
       continue
@@ -843,7 +865,7 @@ export async function redeemCode(game, role, cookie, code) {
   for (const host of gatewayOrder(g)) {
     let data
     try {
-      data = await requestJson(`${host}/common/apicdkey/api/webExchangeCdkey?${cdkeyQuery(g, role, code)}`, {
+      data = await requestExchange(`${host}/common/apicdkey/api/webExchangeCdkey?${cdkeyQuery(g, role, code)}`, {
         headers: { Cookie: cookie, Referer: "https://webstatic.mihoyo.com/" }
       })
     } catch (err) {
