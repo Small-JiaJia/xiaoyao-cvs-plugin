@@ -470,7 +470,7 @@ export default class miHoYoApi {
 					// 一旦两者不一致（比如改了 body 却忘了这里）就固定 -10001，且极难查。
 					'DS': (sign ? this.getDs2(query, body, mys.salt2) : this.getDs(mys.salt)),
 					"Referer": "https://app.mihoyo.com",
-					"x-rpc-sys_version": "12",
+					"x-rpc-sys_version": dev.sys_version,
 					"Host": new URL(mys.bbs_api).host,
 					"User-Agent": "okhttp/4.8.0",
 				}
@@ -549,7 +549,7 @@ export default class miHoYoApi {
 					// 避免 Cookie 头是 undefined 导致固定的 -100「登录状态失效」
 					Cookie: this.cookies?.includes("stoken") ? this.cookies : this.cookie,
 					DS: this.getDs(this.isOs ? mys.osSalt : mys.saltWeb),
-					'x-rpc-sys_version': '12',
+					'x-rpc-sys_version': dev.sys_version,
 					'x-rpc-channel': 'mihoyo',
 					'x-rpc-device_id': dev.device_id,
 					'x-rpc-device_name': dev.device_name,
@@ -597,7 +597,7 @@ export default class miHoYoApi {
 					"x-rpc-device_model": dev.device_model,
 					'x-rpc-app_version': mys.APP_VERSION,
 					'x-rpc-game_biz': 'bbs_cn',
-					"x-rpc-sys_version": "11",
+					"x-rpc-sys_version": dev.sys_version,
 					"x-rpc-aigis": '',
 					"Content-Type": "application/json;",
 					"x-rpc-client_type": "2",
