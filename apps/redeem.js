@@ -204,7 +204,7 @@ function boundOverseas(e, game) {
  * 风控和限额重扫都没用，说成「重新绑定」只会让用户白费功夫。
  */
 function roleErrorText(retcode) {
-  const RISK_CODES = [ 1034, 5003, 10035, 10041 ]
+  const RISK_CODES = [ 1028, 1034, 5003, 10035, 10041 ]
   const LIMIT_CODES = [ 10101, 10102 ]
   if (retcode === -100 || retcode === -1071 || retcode === -1033) return "登录状态失效，请重新发送 #扫码绑定"
   if (RISK_CODES.includes(retcode)) return `米游社要求安全验证（retcode:${retcode}），请稍后再试`

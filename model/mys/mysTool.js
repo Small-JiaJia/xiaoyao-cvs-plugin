@@ -1,6 +1,6 @@
-// 米游社 App 版本号，跟着官方 APK 走。2.119.2 实测：原有 DS 盐未轮换，
-// 旧盐 + 新版本号请求 createQRLogin / getGameList 均 retcode=0，可直接提升
-const APP_VERSION = "2.119.2"
+// 米游社 App 版本号，跟着官方 APK 走。2.121.0 实测：原有 DS 盐未轮换，
+// createQRLogin / getGameList 均 retcode=0，签到签名也照旧被接受（假 stoken 回 -100 而非 -10001）
+const APP_VERSION = "2.121.0"
 const mhyVersion = "2.11.1"
 const salt = "S9Hrn38d2b55PamfIR9BNA3Tx9sQTOem" // k2
 // POST 类（社区签到 signIn）的 DS2 盐。旧盐 LyD1rXqMv2GJhnwdvCBjFOKGiKuLY3aO

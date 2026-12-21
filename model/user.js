@@ -47,7 +47,8 @@ let mysTaskState = { left: 0, finishAt: "" };
  * - limit：10101 查询次数达上限，重试和换凭据都没用，更不能删 sk
  * - unknown：原样把 retcode 带给用户
  */
-const RISK_CODES = [1034, 5003, 10035, 10041]
+// 1028 与 1034 是 App 侧同级的人机验证码（2.121.0 拦截器里分别标 high / common），一并按风控处理
+const RISK_CODES = [1028, 1034, 5003, 10035, 10041]
 const LIMIT_CODES = [10101, 10102]
 
 function failKind(retcode) {
