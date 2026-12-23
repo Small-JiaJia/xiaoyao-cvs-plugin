@@ -337,9 +337,10 @@ export default class user {
             const uid = this.e?.uid || this.e?.user?.getUid?.('gs') || ''
             const r = await refreshCk(this.e.user_id, uid)
             if (!r.ck) {
-                // 换不出来：stoken 真死了才值得让用户重扫，其余情况只记日志
+                // 换不出来：只有明确失效才值得让用户重扫；校验被拒与账号无关，保留凭据
                 if (r.stokenDead) Bot.logger.warn(`[ck自愈] stoken 已失效 qq:${this.e.user_id}：${r.reason}`)
-                else Bot.logger.mark(`[ck自愈] 刷新未成功 qq:${this.e.user_id}：${r.reason}`)
+                else if (r.kind === "invalid") Bot.logger.warn(`[ck自愈] 换取被接口校验拒绝（非凭据失效，保留凭据）qq:${this.e.user_id}：${r.reason}`)
+                else Bot.logger.mark(`[ck自愈] 刷新未成功（保留凭据）qq:${this.e.user_id}：${r.reason}`)
                 return false
             }
             Bot.logger.mark(`[ck自愈] 已换新 ck 并重发 ${type} qq:${this.e.user_id}`)
@@ -875,8 +876,11 @@ export default class user {
                     // 找不到对应条目，没有可精确定位的目标，不动本地文件
                     res.message = `登录已过期，发送【#扫码绑定】重新扫码即可~`
                 } else {
-                    // 换不出来但也没被判死（网络/风控），保留凭证，下次还能自动救
-                    res.message = `米游社接口异常，请稍后重试（已绑定的 stoken 未受影响）`
+                    // 换不出来但也没被判死（接口校验被拒、网络/风控）：保留凭据，下次还能自动救
+                    Bot.logger.warn(`[米游币查询] qq:${this.e.user_id}:${this.e.uid} 凭据暂无法确认（保留 stoken）：${probe.reason || "接口无响应"}`)
+                    res.message = probe.kind === "invalid"
+                        ? `米游社接口校验被拒（${probe.retcode ?? "-"}），与账号登录状态无关，已绑定的 stoken 未受影响，请稍后或等插件更新后再试`
+                        : `米游社接口异常，请稍后重试（已绑定的 stoken 未受影响）`
                 }
             } else if (failKind(retcode) === 'limit') {
                 res.message = `米游社今日查询次数已达上限，请明天再试（不影响已绑定的 stoken）`
@@ -1790,7 +1794,24 @@ export default class user {
         if (Object.keys(ck).length === 0) {
             fs.unlinkSync(file)
         } else {
-            fs.writeFileSync(file, YAML.stringify(ck), 'utf8')
+            // 先写临时文件再改名：写到一半被打断会留下半截 yaml，
+            // 下次绑定时解析失败会按「重建」处理，把同文件里其他账号一起覆盖掉
+            const body = YAML.stringify(ck)
+            const tmp = `${file}.tmp`
+            try {
+                fs.writeFileSync(tmp, body, 'utf8')
+                fs.renameSync(tmp, file)
+            } catch (error) {
+                // rename 在 Windows 上偶发被占用失败（杀软/编辑器），退回直接覆盖
+                try {
+                    fs.writeFileSync(file, body, 'utf8')
+                    if (fs.existsSync(tmp)) fs.unlinkSync(tmp)
+                } catch (error2) {
+                    Bot.logger.error(`[删除token] 写回 ${file} 失败：${error2.message}`)
+                    e.reply?.(`删除绑定记录失败，请稍后重试`)
+                    return false
+                }
+            }
         }
         done()
         return true

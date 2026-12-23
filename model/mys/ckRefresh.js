@@ -26,13 +26,37 @@ const PLUGIN = "xiaoyao-cvs-plugin"
 const REFRESH_TTL = 60 * 1000
 const refreshCache = new Map() // ltuid -> { ck, at }
 
-/** 只有明确「登录状态失效」才算 stoken 死了；网络异常一律不算，避免一次抖动清掉用户凭证 */
-function isStokenDead(res) {
+/**
+ * 与账号凭据无关的接口校验类失败码
+ * -10001：DS 签名/参数被服务端拒（盐或版本不配套会全员命中，2026-12-04 实证）
+ * -3001 / -3005：token 类型或参数不合法
+ * 它们说明不了 stoken 是否还有效，绝不能据此判死、清理凭据
+ */
+const API_REJECT_CODES = [-10001, -3001, -3005]
+
+/**
+ * 只有明确「登录状态失效」才算 stoken 死了；网络异常、接口校验被拒一律不算，
+ * 避免一次抖动或一次接口校验变更就清掉用户凭据
+ */
+export function isStokenDead(res) {
   if (!res) return false
   const code = Number(res.retcode)
-  // -100 登录态失效 / 1002 token 无效 / 10001 参数错（stoken 格式被改过）
-  if ([10001, 1002].includes(code)) return true
+  // 1002：token 无效（只认 v1 的接口遇到 v2 令牌会返回这个）
+  if (code === 1002) return true
+  // 注意 -10001 不在判死集合：它是签名/参数校验被拒，与账号登录态无关
   return code === -100 && /(失效|过期|重新登录|invalid)/i.test(res.message || "")
+}
+
+/**
+ * 归类换取失败的后果，供调用方区分提示与日志
+ * dead：明确登录失效，允许清理凭据
+ * invalid：接口签名/参数被拒，与账号无关，保留凭据等更新或重试
+ * unknown：网络/风控/限额等其它失败，保留凭据
+ */
+function classifyFail(res) {
+  if (isStokenDead(res)) return "dead"
+  if (API_REJECT_CODES.includes(Number(res?.retcode))) return "invalid"
+  return "unknown"
 }
 
 /**
@@ -173,11 +197,14 @@ export async function refreshCk(qq, ltuid, entry, skipCache = false) {
     return { ck: out.ck, ltoken: out.ltoken, stokenDead: false }
   }
 
-  return {
-    ck: "",
-    stokenDead: isStokenDead(out.res),
-    reason: `换取失败 retcode:${out.res?.retcode ?? "-"}(${out.res?.message || "接口无响应"})`
-  }
+  const code = out.res?.retcode ?? "-"
+  const kind = classifyFail(out.res)
+  const detail = `换取失败 retcode:${code}(${out.res?.message || "接口无响应"})`
+  // 签名/参数被拒与账号无关，提示里写明白，避免用户误以为要重新扫码
+  const reason = kind === "invalid"
+    ? `${detail}，接口校验被拒（签名或参数异常），与账号登录状态无关`
+    : detail
+  return { ck: "", stokenDead: kind === "dead", kind, retcode: code, reason }
 }
 
 /** 换到新 ck 后写回本地 yaml，让下次启动直接可用；顺手更新 ltoken */
