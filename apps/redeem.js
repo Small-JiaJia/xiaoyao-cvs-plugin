@@ -13,7 +13,10 @@ import {
   isIdleError,
   idleReason,
   idleKind,
-  isOverseasUid
+  isOverseasUid,
+  digestRedeemCode,
+  gatewayCooldownRemaining,
+  redactRedeemSecrets
 } from "../model/mys/redeemCode.js"
 import { pushMessage } from "../model/push.js"
 import { getOrm } from "../model/mys/orm.js"
@@ -212,6 +215,15 @@ function roleErrorText(retcode) {
   return `查询角色失败（retcode:${retcode}）`
 }
 
+function formatWait(ms) {
+  const sec = Math.max(1, Math.ceil(ms / 1000))
+  return sec < 60 ? `${sec} 秒` : `${Math.ceil(sec / 60)} 分钟`
+}
+
+function pausedText(retryAt) {
+  return `兑换网关限流（HTTP 429），本批兑换已暂停，约 ${formatWait(Math.max(0, retryAt - Date.now()))} 后恢复请求（${new Date(retryAt).toLocaleString("zh-CN")}）`
+}
+
 /**
  * 直接从数据库按 qq 取 ck
  *
@@ -357,6 +369,14 @@ export async function redeemCodeCmd(e) {
       return true
     }
 
+    // 已知冷却时直接返回恢复时间，不再为一次必然失败的兑换去查角色或取码
+    const cooldownScope = boundOverseas(e, cmd.game) ? "global" : "cn"
+    const cooldownLeft = gatewayCooldownRemaining(cmd.game, cooldownScope)
+    if (cooldownLeft > 0) {
+      await reply(pausedText(Date.now() + cooldownLeft))
+      return true
+    }
+
     // 一键兑换：本地码文件里攒的码全试一遍
     if (cmd.action === "batch") {
       const inflightKey = `${e.user_id}:${cmd.game}`
@@ -453,7 +473,7 @@ export async function redeemCodeCmd(e) {
       inflight.delete(key)
     }
   } catch (err) {
-    Bot.logger.error(`[兑换码] 指令处理失败：${err.message}`)
+    Bot.logger.error(`[兑换码] 指令处理失败：${redactRedeemSecrets(err?.message || err)}`)
     await reply("兑换码操作失败，请稍后再试")
   }
   return true
@@ -528,27 +548,71 @@ async function exchangeAll({ e, game, cookie, codes, subscription = null, batch 
     return []
   }
 
+  // 摘要只算一次，后面所有角色复用；状态键与成功去重键都不再包含原始兑换码
+  const codeEntries = []
+  for (const code of codes) {
+    try {
+      codeEntries.push({ code, digest: await digestRedeemCode(code) })
+    } catch {
+      if (!subscription) lines.push("有兑换码格式无效，已跳过")
+    }
+  }
+
+  outer:
   for (const role of targets) {
     // 这是「游戏内角色 id」，不是米游社账号 id。原来这个变量叫 ltuid，
     // 读代码的人会以为它就是账号，节流键写成角色粒度也是这么来的
     const gameUid = role.game_uid
-    for (const code of codes) {
+
+    // 限流冷却期间不再查询兑换接口；手动提示恢复时间，自动任务静默等下一轮
+    const scope = /_global$/.test(String(role.biz || "")) ? "global" : "cn"
+    const cooldownLeft = gatewayCooldownRemaining(game, scope)
+    if (cooldownLeft > 0) {
+      if (subscription) {
+        Bot.logger.mark(`[兑换码] ${game} 仍在限流冷却，约 ${formatWait(cooldownLeft)} 后重试`)
+        return lines
+      }
+      lines.push(pausedText(Date.now() + cooldownLeft))
+      break outer
+    }
+
+    for (const { code, digest } of codeEntries) {
       // 自动任务可能在半路被关闭，每一轮都重新确认
       if (subscription && !readSubs()[subscription.key]) return lines
 
-      const stateKey = `xiaoyao:redeem:${game}:${gameUid}:${code}`
+      const stateKey = `xiaoyao:redeem:${game}:${gameUid}:${digest}`
       // 一键模式：这个码已经在这个角色上兑成功过就跳过。
       // 否则每收到一批新码就整体重跑，老码会全部回一句「已被使用」，既费请求也看不清结果
-      const okKey = `xiaoyao:redeem:ok:${game}:${gameUid}:${code}`
-      if (batch && await redis.get(okKey)) {
-        if (stats) stats.skip++
-        lines.push(`${role.nickname || gameUid}（${gameUid}）· ${code}：之前已兑换过，跳过`)
-        continue
+      const okKey = `xiaoyao:redeem:ok:${game}:${gameUid}:${digest}`
+      if (batch) {
+        let done = await redis.get(okKey)
+        // 升级前成功记录用的是原始码键，读一次后迁到摘要键并删掉旧键，既不丢去重也不留明文
+        const legacyOkKey = `xiaoyao:redeem:ok:${game}:${gameUid}:${code}`
+        if (!done) {
+          done = await redis.get(legacyOkKey)
+          if (done) {
+            await redis.set(okKey, "1", { EX: SEEN_TTL })
+            await redis.del(legacyOkKey).catch?.(() => {})
+          }
+        }
+        if (done) {
+          if (stats) stats.skip++
+          lines.push(`${role.nickname || gameUid}（${gameUid}）· ${code}：之前已兑换过，跳过`)
+          continue
+        }
       }
       let tried = 0
       if (subscription) {
         // 自动任务跳过已经有结论的码，避免每次重复请求
-        const raw = await redis.get(stateKey)
+        let raw = await redis.get(stateKey)
+        if (!raw) {
+          const legacyStateKey = `xiaoyao:redeem:${game}:${gameUid}:${code}`
+          raw = await redis.get(legacyStateKey)
+          if (raw) {
+            await redis.set(stateKey, raw, { EX: SEEN_TTL })
+            await redis.del(legacyStateKey).catch?.(() => {})
+          }
+        }
         // 缓存值坏了只该丢这一条记录，不能让整个订阅本轮中断
         let state = {}
         if (raw) {
@@ -559,31 +623,42 @@ async function exchangeAll({ e, game, cookie, codes, subscription = null, batch 
             await redis.del(stateKey).catch?.(() => {})
           }
         }
+        // 旧版把纯网络故障写成 retcode:null，这种失败不代表码有问题，升级后恢复检查
+        if (state.retcode === null && !state.done) state = { ...state, attempts: 0 }
         if (state.done || (state.attempts || 0) >= MAX_ATTEMPTS) continue
         // 累加而不是恒定 1：否则网络抖动 / 冷却这类非终结失败会被无限重试
         tried = Number(state.attempts) || 0
       }
 
-      // 节流：跨指令、跨任务共享。接口对同一账号有冷却，低于 6 秒容易返 -2016。
-      // 键用账号 id（accId）而不是角色 id：冷却挂在账号上，同一账号下的原神/星铁/绝区零
-      // 角色共用一个冷却，按角色分键等于每个角色各给一份额度，多角色账号必然 -2016
-      const gap = Math.max(6000, Number(cfgDelay()) || 6500)
-      const nextKey = `xiaoyao:redeem:next:${game}:${accId || gameUid}`
-      const wait = Math.min(gap, Math.max(0, Number(await redis.get(nextKey) || 0) - Date.now()))
-      if (wait) await sleep(wait)
-
       let result
-      try {
-        result = await redeemCode(game, role, cookie, code)
-      } catch (err) {
-        // 网关全被限流 / 超时属于接口问题，不是这个码不行。
-        // 提示里区分开，免得用户以为码已经废了
-        const why = String(err?.message || err)
-        const short = /429/.test(why) ? "兑换网关限流" : /超时|timeout/i.test(why) ? "请求超时" : "兑换接口暂时不通"
-        Bot.logger.mark(`[兑换码] ${game}/${gameUid}/${code} 请求失败：${why}`)
-        result = { retcode: null, msg: `${short}，稍后再试`, stop: false }
+      // 冷却（-2016）等足间隔后原码重试一次；重试前重新确认订阅仍然开启
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (subscription && !readSubs()[subscription.key]) return lines
+
+        // 节流：跨指令、跨任务、跨游戏和角色共享。接口对同一账号有冷却，低于 6 秒容易返 -2016。
+        // 键只用账号 id（accId），不能带 game：同一账号下的原神/星铁/绝区零共用一个冷却
+        const gap = Math.max(6000, Number(cfgDelay()) || 6500)
+        const nextKey = `xiaoyao:redeem:next:${accId || gameUid}`
+        const wait = Math.min(gap, Math.max(0, Number(await redis.get(nextKey) || 0) - Date.now()))
+        if (wait) await sleep(wait)
+        if (subscription && !readSubs()[subscription.key]) return lines
+
+        try {
+          result = await redeemCode(game, role, cookie, code)
+        } catch (err) {
+          // 网关故障 / 429 限流不是这个码不行：暂停整批、不写失败次数，下一轮还有机会
+          const why = err?.code === "REDEEM_GATEWAY"
+            ? String(err.message || "兑换网关暂不可用")
+            : err?.kind === "timeout" ? "请求超时" : "兑换接口暂时不通"
+          const safeWhy = redactRedeemSecrets(why, code)
+          Bot.logger.warn(`[兑换码] ${game}/${gameUid}/${digest.slice(0, 8)} 请求失败：${safeWhy}`)
+          return [`${role.nickname || gameUid}（${gameUid}）· 兑换请求：${safeWhy}；本批兑换已暂停，避免重复请求`]
+        }
+        await redis.set(nextKey, String(Date.now() + gap), { EX: 60 })
+
+        if (result.retcode === -2016 && attempt === 0) continue
+        break
       }
-      await redis.set(nextKey, String(Date.now() + gap), { EX: 60 })
 
       // 一键模式记下成功的码，下次重跑直接跳过（兑换码本身 7 天内不会失效）
       if (batch) {
@@ -608,12 +683,12 @@ async function exchangeAll({ e, game, cookie, codes, subscription = null, batch 
       const quiet = !!subscription && !result.stop &&
         !isTerminal(result.retcode) && tried + 1 < MAX_ATTEMPTS
       if (quiet) {
-        Bot.logger.mark(`[兑换码] ${game}/${gameUid}/${code} 暂时失败（${result.retcode}），稍后重试`)
+        Bot.logger.mark(`[兑换码] ${game}/${gameUid}/${digest.slice(0, 8)} 暂时失败（${result.retcode}），稍后重试`)
       } else {
-        lines.push(`${role.nickname || gameUid}（${gameUid}）· ${code}：${result.msg}`)
+        lines.push(`${role.nickname || gameUid}（${gameUid}）· ${code}：${redactRedeemSecrets(result.msg, code)}`)
       }
-      // 凭据失效或频率异常，这个账号剩下的码不用再试
-      if (result.stop) break
+      // 凭据失效或频率异常，这个账号剩下的角色和码都不用再试
+      if (result.stop) break outer
     }
   }
   return lines
@@ -680,6 +755,7 @@ export async function redeemAutoTask() {
    * 否则同游戏 N 份订阅就会并发打 N 次、日志也跟着刷 N 行。
    */
   const codeCache = new Map()
+  const cooldownNoted = new Set()
   const codesFor = async (game) => {
     if (!codeCache.has(game)) {
       try {
@@ -697,6 +773,16 @@ export async function redeemAutoTask() {
       if (!sub?.qq || !REDEEM_GAMES[sub.game]) continue
       // 任务跑的过程中用户可能已经关掉了订阅
       if (!readSubs()[key]) continue
+
+      // 手动或上一轮自动兑换撞上 429 后，冷却期内不再取码、不再查角色
+      const cooldownLeft = gatewayCooldownRemaining(sub.game, "cn")
+      if (cooldownLeft > 0) {
+        if (!cooldownNoted.has(sub.game)) {
+          cooldownNoted.add(sub.game)
+          Bot.logger.mark(`[兑换码] ${sub.game} 网关限流冷却中，约 ${formatWait(cooldownLeft)} 后继续`)
+        }
+        continue
+      }
 
       try {
         let codes
@@ -768,7 +854,7 @@ export async function redeemAutoTask() {
           pending.get(tk).blocks.push({ qq: sub.qq, game: REDEEM_GAMES[sub.game].name, lines })
         }
       } catch (err) {
-        const msg = err?.message || String(err)
+        const msg = redactRedeemSecrets(err?.message || err)
         if (/请求超时|aborted|timeout/i.test(msg)) {
           Bot.logger.warn(`[兑换码] 自动兑换超时（${sub.game}），下一轮重试`)
         } else {

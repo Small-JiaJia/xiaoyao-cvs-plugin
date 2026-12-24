@@ -1,3 +1,4 @@
+import crypto from "node:crypto"
 import fetch from "node-fetch"
 
 /**
@@ -36,12 +37,12 @@ export const REDEEM_GAMES = {
     osbiz: "hkrpg_global",
     hylHosts: ["https://sg-hkrpg-api.hoyolab.com", "https://public-operation-hkrpg.hoyolab.com"],
     /**
-     * hkrpg-api 是现在的主力网关。
-     * public-operation-hkrpg 自 2026-12 起对部分出口 IP 固定回 HTTP 429，
-     * 连不通就换另一套，别让整批兑换因为一个域名限流而报「暂时失败」。
+     * 官网国服兑换入口优先；只有非 429 的网络或服务故障才尝试备用网关。
+     * 收到 HTTP 429 时按 Retry-After 对整个游戏的兑换统一冷却，
+     * 不切换域名继续试探，避免限流期间叠加请求。
      */
-    host: "https://hkrpg-api.mihoyo.com",
-    hosts: ["https://hkrpg-api.mihoyo.com", "https://public-operation-hkrpg.mihoyo.com"],
+    host: "https://public-operation-hkrpg.mihoyo.com",
+    hosts: ["https://public-operation-hkrpg.mihoyo.com", "https://hkrpg-api.mihoyo.com"],
     official: "80823548",
     source: "hsr",
     gid: 6
@@ -77,6 +78,44 @@ export const REDEEM_GAMES = {
 
 /** 星布谷地兑换网关认的 App 内嵌 webview UA，缺了容易被判成非官方来源 */
 const UA_BBS = "Mozilla/5.0 (Linux; Android 13; PJZ110) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.5735.196 Mobile Safari/537.36 miHoYoBBS/2.57.0"
+
+/** 去重记录只保存兑换码的 HMAC 摘要，Redis 键与日志里不落原始码 */
+const REDEEM_DIGEST_SECRET_KEY = "xiaoyao:redeem:private:digest-key:v1"
+let redeemDigestSecretPromise
+
+export async function digestRedeemCode(code) {
+  const value = String(code || "").trim().toUpperCase()
+  if (!isRealCode(value)) throw new Error("兑换码格式无效")
+  if (!redeemDigestSecretPromise) {
+    redeemDigestSecretPromise = (async () => {
+      let secret = await redis.get(REDEEM_DIGEST_SECRET_KEY)
+      if (!/^[a-f0-9]{64}$/.test(String(secret || ""))) {
+        const candidate = crypto.randomBytes(32).toString("hex")
+        await redis.set(REDEEM_DIGEST_SECRET_KEY, candidate, { NX: true })
+        secret = await redis.get(REDEEM_DIGEST_SECRET_KEY)
+      }
+      if (!/^[a-f0-9]{64}$/.test(String(secret || ""))) throw new Error("兑换码摘要密钥不可用")
+      return secret
+    })().catch(err => {
+      redeemDigestSecretPromise = null
+      throw err
+    })
+  }
+  const secret = await redeemDigestSecretPromise
+  return crypto.createHmac("sha256", Buffer.from(secret, "hex")).update(value, "utf8").digest("hex")
+}
+
+/** 错误与日志里可能带出凭据或完整码，统一脱敏 */
+export function redactRedeemSecrets(value, code = "") {
+  let text = String(value || "")
+  if (code) {
+    text = text.replace(new RegExp(String(code).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), "[REDACTED]")
+  }
+  return text
+    .replace(/(authkey|cookie_token(?:_v2)?|account_token|stoken|ltoken)=([^&\s;,]+)/gi, "$1=[REDACTED]")
+    .replace(/(cdkey)=([^&\s;,]+)/gi, "$1=[REDACTED]")
+    .slice(0, 180)
+}
 
 /** 指令前缀 → 游戏。沿用 xhh-TL 的约定，# 原神 / * 星铁 / % 绝区零 */
 export const PREFIX_GAME = { "#": "gs", "*": "sr", "%": "zzz" }
@@ -224,6 +263,16 @@ function splitCodes(arg, max) {
   return codes
 }
 
+const requestError = (kind, message, details = {}) => Object.assign(new Error(message), { kind, ...details })
+
+/** Retry-After 支持秒数与 HTTP 日期；缺失或非法回退 60 秒，最长 24 小时 */
+export function retryAfterMs(value, now = Date.now()) {
+  if (value == null || String(value).trim() === "") return 60_000
+  const seconds = Number(value)
+  const delay = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(value) - now
+  return Number.isFinite(delay) && delay > 0 ? Math.min(24 * 3600 * 1000, delay) : 60_000
+}
+
 /** 带超时的 JSON 请求。接口偶发挂住，不能无限等 */
 export async function requestJson(url, options = {}) {
   const controller = new AbortController()
@@ -236,54 +285,98 @@ export async function requestJson(url, options = {}) {
       redirect: "error",
       size: 2 * 1024 * 1024
     })
-    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    if (!res.ok) {
+      throw requestError("http", `HTTP ${res.status}`, {
+        status: res.status,
+        retryAfter: res.status === 429 ? retryAfterMs(res.headers?.get?.("retry-after")) : 0
+      })
+    }
     const text = await res.text()
-    const data = JSON.parse(text)
+    let data
+    try {
+      data = JSON.parse(text)
+    } catch {
+      if (controller.signal.aborted) throw requestError("timeout", "请求超时")
+      throw requestError("invalid", "接口返回格式异常")
+    }
     if (!data || typeof data !== "object" || Array.isArray(data)) {
-      throw new Error("接口返回格式异常")
+      throw requestError("invalid", "接口返回格式异常")
     }
     return data
   } catch (err) {
+    if (err?.kind) throw err
     // 超时被 AbortController 中断时，原始信息是英文的 The operation was aborted.
     // 统一成一句能直接展示给用户的中文，自动任务也方便按「超时」降级处理
-    if (err?.name === "AbortError" || err?.name === "TimeoutError" ||
+    if (controller.signal.aborted || err?.name === "AbortError" || err?.name === "TimeoutError" ||
       /aborted|timeout/i.test(String(err?.message || ""))) {
-      throw new Error("请求超时")
+      throw requestError("timeout", "请求超时")
     }
-    throw err
+    throw requestError("network", err?.message || "接口连接失败")
   } finally {
     clearTimeout(timer)
   }
 }
 
-/** 官方冷却的重试等待：等 2.6 秒原地补一次 */
-const COOLDOWN_RETRY_MS = 2600
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
-
 /**
- * 打一次兑换接口
+ * 兑换网关冷却
  *
- * -2016 是官方自己的兑换冷却（同一账号连发太快），码本身没问题。
- * 等 2.6 秒再补一次，多数情况就过了；仍失败才把冷却交给上层判失败。
+ * HTTP 429 表示服务端在限流：按 Retry-After 对整个游戏的兑换统一冷却，
+ * 手动与自动共用，期间不再切换域名或其他角色继续试探。
+ * 5xx / 超时 / 连接失败只降级单个网关的排序，另一套仍可继续尝试。
  */
-async function requestExchange(url, options) {
-  let data = await requestJson(url, options)
-  if (data?.retcode === -2016) {
-    await sleep(COOLDOWN_RETRY_MS)
-    data = await requestJson(url, options)
-  }
-  return data
-}
-
-/**
- * 兑换网关的失败冷却
- *
- * 429 / 5xx 这类是网关自己的问题，换一套域名通常就通了，
- * 但冷却过的网关先排到最后，免得每次都白撞一遍。
- * 只降级排序、不跳过：万一另一套也不通，还得回来试它。
- */
+const gatewayCooldowns = new Map() // "game:scope" -> 恢复请求的时间戳
 const GATEWAY_COOLDOWN = 5 * 60 * 1000
 const gatewayDownAt = new Map()
+
+const cooldownKey = (game, scope = "cn") => `${game}:${scope}`
+const roleScope = role => /_global$/.test(String(role?.biz || "")) ? "global" : "cn"
+
+function recordGatewayRateLimit(game, scope, retryAfter, now = Date.now()) {
+  const until = now + (Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 60_000)
+  const key = cooldownKey(game, scope)
+  gatewayCooldowns.set(key, Math.max(gatewayCooldowns.get(key) || 0, until))
+  return gatewayCooldowns.get(key)
+}
+
+/** 某游戏 / 线路剩余冷却毫秒数；0 表示可以请求 */
+export function gatewayCooldownRemaining(game, scope = "cn", now = Date.now()) {
+  return Math.max(0, (gatewayCooldowns.get(cooldownKey(game, scope)) || 0) - now)
+}
+
+export function resetGatewayCooldownsForTest() {
+  gatewayCooldowns.clear()
+  gatewayDownAt.clear()
+}
+
+function rateLimitError(game, scope, retryAt) {
+  return Object.assign(new Error("兑换网关限流（HTTP 429），请稍后再试"), {
+    code: "REDEEM_GATEWAY",
+    kind: "rate_limit",
+    status: 429,
+    retryAt,
+    game,
+    scope
+  })
+}
+
+function gatewayFailureError(failures) {
+  const limited = failures.filter(x => x.status === 429)
+  const kinds = new Set(failures.map(x => x.kind || "network"))
+  let message = "所有兑换网关均不可用"
+  if (limited.length && limited.length === failures.length) message = "兑换网关限流（HTTP 429），请稍后再试"
+  else if (kinds.size === 1) {
+    if (kinds.has("timeout")) message = "兑换请求超时，请稍后再试"
+    else if (kinds.has("network")) message = "兑换网关连接失败，请稍后再试"
+    else if (kinds.has("invalid")) message = "兑换接口返回异常，请稍后再试"
+    else if (kinds.has("http")) message = `兑换服务暂不可用（HTTP ${failures[0].status}），请稍后再试`
+  }
+  const reasons = failures.map(x => x.label).filter(Boolean).join("；")
+  return Object.assign(new Error(reasons ? `${message}（${reasons}）` : message), {
+    code: "REDEEM_GATEWAY",
+    kind: limited.length && limited.length === failures.length ? "rate_limit" : "gateway",
+    failures
+  })
+}
 
 function markGatewayDown(host) {
   gatewayDownAt.set(host, Date.now() + GATEWAY_COOLDOWN)
@@ -706,7 +799,12 @@ export async function getRoles(game, cookie) {
   if (!g.osbiz) return { retcode: 0, roles: [], overseas: false }
 
   const os = await fetchRoles(game, g.osbiz, cookie)
-  if (os.retcode !== 0) return { retcode: os.retcode, roles: [], overseas: true }
+  if (os.retcode !== 0) {
+    // 国服查询已经成功且为空，说明凭据本身是有效的国服凭据；
+    // 再用同一份凭据探国际服时常见「参数错误 / 未登录」（例如只有国服角色、没玩绝区零），
+    // 这应当按「两边都没有角色」处理，而不是把整个查询报成失败。
+    return { retcode: 0, roles: [], overseas: false }
+  }
   return { retcode: 0, roles: os.roles, overseas: true }
 }
 
@@ -761,7 +859,7 @@ function hygHeaders(cookie) {
 async function exchangeHyg(g, role, cookie, code) {
   const headers = hygHeaders(cookie)
   try {
-    const data = await requestExchange(`${g.host}/common/apicdkey/api/webExchangeCdkeyRisk`, {
+    const data = await requestJson(`${g.host}/common/apicdkey/api/webExchangeCdkeyRisk`, {
       method: "POST",
       headers,
       body: JSON.stringify({
@@ -774,11 +872,13 @@ async function exchangeHyg(g, role, cookie, code) {
     })
     if (typeof data.retcode === "number") return data
   } catch (err) {
+    // 限流不是入口故障：不能再换另一个入口继续撞
+    if (err?.status === 429) throw err
     // Risk 入口打盹（网关 5xx、返回非 JSON）时退回旧 GET，
     // 不让整批兑换因为一个入口异常全废。换错 biz 会回 -1048，那种错误会照常抛给用户
-    Bot.logger.warn(`[兑换码] 星布谷地 Risk 入口异常，改走旧 GET：${err.message}`)
+    Bot.logger.warn(`[兑换码] 星布谷地 Risk 入口异常（${err?.kind || "network"}），改走旧 GET`)
   }
-  return requestExchange(`${g.host}/common/apicdkey/api/webExchangeCdkey?${cdkeyQuery(g, role, code)}`, { headers })
+  return requestJson(`${g.host}/common/apicdkey/api/webExchangeCdkey?${cdkeyQuery(g, role, code)}`, { headers })
 }
 
 /**
@@ -814,25 +914,37 @@ function hylQuery(g, role, code) {
 
 /** 国际服：多套 Hyl 网关轮询，业务 retcode 直接返回 */
 async function redeemOverseas(g, role, cookie, code) {
+  const scope = "global"
+  const left = gatewayCooldownRemaining(g.key, scope)
+  if (left > 0) throw rateLimitError(g.key, scope, Date.now() + left)
   const failures = []
-  // 和国服一样按冷却排序：被限流过的那套先让开，但不清除，全都不可用时还会回来试
+  // 非 429 故障过的网关先排到最后；429 则整个国际服线路统一冷却
   const hosts = [...(g.hylHosts || [])].sort((a, b) => Number(isGatewayDown(a)) - Number(isGatewayDown(b)))
   for (const host of hosts) {
     let data
     try {
-      data = await requestExchange(`${host}/common/apicdkey/api/webExchangeCdkeyHyl?${hylQuery(g, role, code)}`, {
+      data = await requestJson(`${host}/common/apicdkey/api/webExchangeCdkeyHyl?${hylQuery(g, role, code)}`, {
         headers: osHeaders(cookie)
       })
     } catch (err) {
+      if (err?.status === 429) {
+        const until = recordGatewayRateLimit(g.key, scope, err.retryAfter)
+        Bot.logger.warn(`[兑换码] ${g.key}(国际服) 网关限流（HTTP 429），暂停至 ${new Date(until).toLocaleString("zh-CN")}`)
+        throw rateLimitError(g.key, scope, until)
+      }
       markGatewayDown(host)
-      failures.push(`${new URL(host).host}：${err.message}`)
-      Bot.logger.mark(`[兑换码] ${g.key}(国际服) 网关不可用（${err.message}），换下一个：${host}`)
+      failures.push({ label: `${new URL(host).host}：${err.message}`, kind: err?.kind || "network", status: err?.status })
+      Bot.logger.mark(`[兑换码] ${g.key}(国际服) 网关不可用（${err?.kind || "network"}），换下一个：${new URL(host).host}`)
       continue
     }
-    if (typeof data.retcode !== "number") throw new Error("兑换结果缺少 retcode")
+    if (typeof data.retcode !== "number" || !Number.isFinite(data.retcode)) {
+      markGatewayDown(host)
+      failures.push({ label: `${new URL(host).host}：兑换结果缺少 retcode`, kind: "invalid" })
+      continue
+    }
     return toResult(g.key, role, code, data)
   }
-  throw new Error(`所有兑换网关均不可用（${failures.join("；")}）`)
+  throw gatewayFailureError(failures)
 }
 
 /**
@@ -845,12 +957,31 @@ async function redeemOverseas(g, role, cookie, code) {
  */
 export async function redeemCode(game, role, cookie, code) {
   const g = REDEEM_GAMES[game]
+  const scope = roleScope(role)
+  const left = gatewayCooldownRemaining(game, scope)
+  if (left > 0) throw rateLimitError(game, scope, Date.now() + left)
 
   // 星布谷地只有一套网关（POST Risk 入口），单独走
   if (g.style === "hyg") {
-    const data = await exchangeHyg(g, role, cookie, code)
-    if (typeof data.retcode !== "number") throw new Error("兑换结果缺少 retcode")
-    return toResult(game, role, code, data)
+    try {
+      const data = await exchangeHyg(g, role, cookie, code)
+      if (typeof data.retcode !== "number" || !Number.isFinite(data.retcode)) {
+        throw requestError("invalid", "兑换结果缺少 retcode")
+      }
+      return toResult(game, role, code, data)
+    } catch (err) {
+      if (err?.status === 429) {
+        const until = recordGatewayRateLimit(game, scope, err.retryAfter)
+        Bot.logger.warn(`[兑换码] ${game} 网关限流（HTTP 429），暂停至 ${new Date(until).toLocaleString("zh-CN")}`)
+        throw rateLimitError(game, scope, until)
+      }
+      if (err?.code === "REDEEM_GATEWAY") throw err
+      throw Object.assign(new Error(`兑换网关暂不可用：${err?.message || "网络异常"}`), {
+        code: "REDEEM_GATEWAY",
+        kind: err?.kind || "network",
+        status: err?.status
+      })
+    }
   }
 
   // 国际服角色走 Hoyolab
@@ -859,31 +990,41 @@ export async function redeemCode(game, role, cookie, code) {
     return redeemOverseas(g, role, cookie, code)
   }
 
-  // 同一游戏可能挂着两套域名。429 / 5xx / 超时只说明这套网关不行，
-  // 换一套照样能兑；当成「这个码兑不了」判死会把整批码都耽误掉
+  // 同一游戏可能挂着两套域名。5xx / 超时 / 连接失败只说明这套网关不行，
+  // 可以试备用；HTTP 429 是服务端在限流，必须立刻停手等待，不能换域名继续撞。
   const failures = []
   for (const host of gatewayOrder(g)) {
     let data
     try {
-      data = await requestExchange(`${host}/common/apicdkey/api/webExchangeCdkey?${cdkeyQuery(g, role, code)}`, {
+      data = await requestJson(`${host}/common/apicdkey/api/webExchangeCdkey?${cdkeyQuery(g, role, code)}`, {
         headers: { Cookie: cookie, Referer: "https://webstatic.mihoyo.com/" }
       })
     } catch (err) {
+      if (err?.status === 429) {
+        const until = recordGatewayRateLimit(game, scope, err.retryAfter)
+        Bot.logger.warn(`[兑换码] ${game} 网关限流（HTTP 429），暂停至 ${new Date(until).toLocaleString("zh-CN")}`)
+        throw rateLimitError(game, scope, until)
+      }
       markGatewayDown(host)
-      failures.push(`${new URL(host).host}：${err.message}`)
-      Bot.logger.mark(`[兑换码] ${game} 网关不可用（${err.message}），换下一个：${host}`)
+      failures.push({ label: `${new URL(host).host}：${err.message}`, kind: err?.kind || "network", status: err?.status })
+      Bot.logger.mark(`[兑换码] ${game} 网关不可用（${err?.kind || "network"}），换下一个：${new URL(host).host}`)
       continue
     }
-    if (typeof data.retcode !== "number") throw new Error("兑换结果缺少 retcode")
+    if (typeof data.retcode !== "number" || !Number.isFinite(data.retcode)) {
+      markGatewayDown(host)
+      failures.push({ label: `${new URL(host).host}：兑换结果缺少 retcode`, kind: "invalid" })
+      continue
+    }
     return toResult(game, role, code, data)
   }
   // 一条都走不通才判失败，把每个网关的原因带上，日志里能直接看出是限流还是超时
-  throw new Error(`所有兑换网关均不可用（${failures.join("；")}）`)
+  throw gatewayFailureError(failures)
 }
 
 /** 兑换结果统一成 { retcode, msg, stop }，几个网关共用一份 */
 function toResult(game, role, code, data) {
-  Bot.logger.mark(`[兑换码] ${game}/${role.game_uid}/${code} retcode=${data.retcode} ${String(data.message || "").slice(0, 120)}`)
+  const safeMessage = redactRedeemSecrets(String(data.message || ""), code).slice(0, 120)
+  Bot.logger.mark(`[兑换码] ${game}/${role.game_uid} retcode=${data.retcode} ${safeMessage}`)
   return {
     retcode: data.retcode,
     msg: CODE_MESSAGES[data.retcode] || "兑换失败，请稍后再试",

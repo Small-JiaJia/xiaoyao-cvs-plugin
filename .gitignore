@@ -5,3 +5,4 @@ help-cfg.js
 .workbuddy/
 .workbuddy-ai/
 *.genie
+tests/
