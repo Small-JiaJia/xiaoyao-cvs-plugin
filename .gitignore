@@ -5,4 +5,7 @@ help-cfg.js
 .workbuddy/
 .workbuddy-ai/
 *.genie
+# 维护者本地文档与回归套件（暂不公开，仅本地保留）
+docs/
 tests/
+AGENTS.md

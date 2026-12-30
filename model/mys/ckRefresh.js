@@ -229,7 +229,17 @@ export function saveRefreshedCk(qq, ck, ltoken) {
       if (ltuid && String(node.get("stuid")) !== String(ltuid)) continue
       if (ltoken) node.set("ltoken", ltoken)
     }
-    fs.writeFileSync(file, doc.toString(), "utf8")
+    // 临时文件 + 原子替换：写回途经网络刷新，崩溃后不能留下半截 yaml
+    const out = doc.toString()
+    const tmp = `${file}.${process.pid}.tmp`
+    try {
+      fs.writeFileSync(tmp, out, "utf8")
+      fs.renameSync(tmp, file)
+    } finally {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp)
+      } catch {}
+    }
     return true
   } catch {
     return false

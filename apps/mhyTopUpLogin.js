@@ -32,9 +32,10 @@ export async function qrCodeLogin(e, { render }) {
   let res = await Mys.qrCodeLogin()
   if (!res?.data) return false
 
-  // 先上锁再渲染：Common.render 是串行的，实测慢的时候要 40~50s，
-  // 这段时间里重复点击会通过 Mys.qrCodeLogin 的缓存检查，再排一次队渲染。
-  // 把锁提前到这里，重复触发会被直接拦下。
+  // 先上锁再渲染：渲染很慢（实测 40~50s），这段时间里重复点击会通过
+  // Mys.qrCodeLogin 的缓存检查，再排一次队渲染。把锁提前到这里，重复触发
+  // 会被直接拦下。并发渲染不共享 HTML 文件（render.js 用唯一 saveId），
+  // 这里锁的是同一用户的重复点击。
   await utils.redisSet(e.user_id, "GetQrCode", { GetQrCode: 1 }, 60 * 5)
 
   let image

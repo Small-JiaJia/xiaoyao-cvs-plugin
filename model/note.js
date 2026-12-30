@@ -83,7 +83,17 @@ export default class note {
   saveNote(data) {
     if (!data) return false
     let yaml = YAML.stringify(data)
-    fs.writeFileSync(`${this.Cfg}note.yaml`, yaml, "utf8")
+    // 临时文件 + 原子替换：中途崩溃不会留下半截 yaml
+    const file = `${this.Cfg}note.yaml`
+    const tmp = `${file}.${process.pid}.tmp`
+    try {
+      fs.writeFileSync(tmp, yaml, "utf8")
+      fs.renameSync(tmp, file)
+    } finally {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp)
+      } catch {}
+    }
   }
 
   isTaskAdmin() {

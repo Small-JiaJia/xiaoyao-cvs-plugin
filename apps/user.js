@@ -13,6 +13,7 @@ import fs from "fs";
 import YAML from 'yaml'
 import User from "../model/user.js"
 import { refreshCk, listAccounts, saveRefreshedCk } from "../model/mys/ckRefresh.js"
+import { withKeyLock } from "../components/asyncLock.js"
 
 export const rule = {
 	userInfo: {
@@ -236,6 +237,12 @@ export async function mytoken(e) {
 }
 
 export async function bindLogin_ticket(e) {
+	// 账号类写操作按 QQ 串行：绑定/删除/刷新互相之间不交错（避免删除清理库里
+	// 旧凭据时，另一条并发的重新绑定刚好写入、又被删掉）
+	return withKeyLock(`user:${e.user_id}`, () => bindLogin_ticketInner(e))
+}
+
+async function bindLogin_ticketInner(e) {
 	if (!e.isPrivate) {
 		e.reply("请私聊发送")
 		return true;
@@ -258,6 +265,10 @@ export async function bindLogin_ticket(e) {
 }
 
 export async function bindStoken(e, uid = '') {
+	return withKeyLock(`user:${e.user_id}`, () => bindStokenInner(e, uid))
+}
+
+async function bindStokenInner(e, uid = '') {
 	if (!e.isPrivate) {
 		e.reply("请私聊发送")
 		return true;
@@ -350,6 +361,10 @@ export async function cloudToken(e) {
 }
 
 export async function delSign(e) {
+	return withKeyLock(`user:${e.user_id}`, () => delSignInner(e))
+}
+
+async function delSignInner(e) {
 	let user = new User(e);
 	e.msg = e.msg.replace(/#|删除|我的/g, "");
 	let isSk = /sk|stoken/.test(e.msg);
@@ -388,6 +403,10 @@ export async function delSign(e) {
 	return true;
 }
 export async function updCookie(e) {
+	return withKeyLock(`user:${e.user_id}`, () => updCookieInner(e))
+}
+
+async function updCookieInner(e) {
 	let stoken = await gsCfg.getUserStoken(e.user_id);
 	if (Object.keys(stoken).length == 0) {
 		e.reply("还没绑定米游社账号，发送【#扫码绑定】扫码即可~")
