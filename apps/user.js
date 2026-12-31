@@ -14,6 +14,7 @@ import YAML from 'yaml'
 import User from "../model/user.js"
 import { refreshCk, listAccounts, saveRefreshedCk } from "../model/mys/ckRefresh.js"
 import { withKeyLock } from "../components/asyncLock.js"
+import { absorbLocalIntoArchive, noteGachaSuccess } from "../model/gachaArchive.js"
 
 export const rule = {
 	userInfo: {
@@ -80,7 +81,6 @@ export async function userInfo(e, {
 	return await Common.render(`user/userInfo`, {
 		uid: e.user_id,
 		ltuid: ck || e.user_id,
-		save_id: e.user_id,
 		day,
 		sumData
 	}, {
@@ -89,7 +89,6 @@ export async function userInfo(e, {
 		scale: 1.2
 	})
 }
-let configData = gsCfg.getfileYaml(`${_path}/plugins/xiaoyao-cvs-plugin/config/`, "config");
 export async function gcPaylog(e) {
 	let user = new User(e);
 	await user.cookie(e)
@@ -120,7 +119,7 @@ export async function gcPaylog(e) {
 	if (isGet) {
 		sendMsg = [...sendMsg, ...[1, `uid:${e.uid}`, e.msg]]
 	} else {
-		let time = (configData.gclogEx || 5) * 60
+		let time = (user.configSign.gclogEx || 5) * 60
 		redis.set(`xiaoyao:gcPaylog:${e.user_id}`, Math.floor(Date.now() / 1000) + time, { //数据写入缓存避免重复请求
 			EX: time
 		});
@@ -141,6 +140,47 @@ export async function gcPaylog(e) {
 	await utils.replyMake(e, sendMsg, 1)
 	return true;
 }
+// 宿主 logUrl() 的返回值是统计结果，并不能证明有卡池更新成功。
+async function updateAndArchive(e, GachaLog) {
+	const fetched = new Map()
+	let uid = ''
+	let interrupted = false
+	let attempted = 0
+	class TrackedLog extends GachaLog {
+		async updateLog(...args) {
+			attempted++
+			const result = await super.updateLog(...args)
+			if (this.uid && Number.isInteger(result?.num) && result.num >= 0) {
+				uid = String(this.uid)
+				fetched.set(String(this.type), new Date().toISOString())
+			}
+			return result
+		}
+	}
+	try {
+		await new TrackedLog(e).logUrl()
+	} catch {
+		interrupted = true
+		Bot.logger.warn('[抽卡归档] 本地更新流程中断')
+	}
+	if (!uid) return '【归档结果】未确认任何卡池更新成功，本次未归档。'
+	e.uid = uid
+	const target = { game: e.isSr ? 'sr' : 'gs', uid, userId: e.user_id }
+	const status = `确认更新 ${fetched.size}/${attempted} 个卡池${interrupted ? '（流程中断）' : ''}`
+	let result
+	try {
+		result = await absorbLocalIntoArchive({ ...target, fetchedPools: Object.fromEntries(fetched) })
+	} catch {
+		Bot.logger.warn(`[抽卡归档] uid:${uid} 归档失败，请检查本地与归档文件`)
+		return `【归档结果】${status}，归档失败。请私聊发送 #抽卡归档盘点 核对。`
+	}
+	if (result.totalAfter == null) return `【归档结果】${status}，本地暂无可归档记录，本次未归档。`
+	await noteGachaSuccess(target)
+	const added = result.totalAfter - result.totalBefore
+	if (result.changed) Bot.logger.mark(`[抽卡归档] uid:${uid} 已吸收进归档：${result.totalBefore}→${result.totalAfter}`)
+	return `【归档结果】${status}\n归档成功：${result.totalBefore} → ${result.totalAfter} 条，新增 ${added} 条，同 ID 字段冲突 ${result.conflicts} 条`
+}
+
 export async function gclog(e) {
 	let user = new User(e);
 	await user.cookie(e)
@@ -164,26 +204,31 @@ export async function gclog(e) {
 	// e.reply(e.msg)
 	let sendMsg = [];
 	e.reply("抽卡记录获取中请稍等...")
+	const previousReply = e._reply
 	e._reply = e.reply;
 	e.reply = (msg) => {
 		sendMsg.push(msg)
 	}
-	if (isGet) {
-		sendMsg = [...sendMsg, ...[1, `uid:${e.uid}`, e.msg]]
-	} else {
-		if (isV3) {
-			let gclog = (await import(`file://${_path}/plugins/genshin/model/gachaLog.js`)).default
-			await (new gclog(e)).logUrl()
+	try {
+		if (isGet) {
+			sendMsg.push(`uid:${e.uid}`, e.msg)
+		} else if (isV3) {
+			const { default: GachaLog } = await import(`file://${_path}/plugins/genshin/model/gachaLog.js`)
+			const receipt = await updateAndArchive(e, GachaLog)
+			sendMsg.push(receipt)
 		} else {
-			let {
-				bing
-			} = (await import(`file://${_path}/lib/app/gachaLog.js`))
+			const { bing } = await import(`file://${_path}/lib/app/gachaLog.js`)
 			e.isPrivate = true;
 			await bing(e)
+			sendMsg.push('【归档结果】旧版宿主无法确认逐池更新结果，本次未归档。')
 		}
+		await utils.replyMake(e, sendMsg, 0)
+	} finally {
+		e.reply = e._reply
+		if (previousReply === undefined) delete e._reply
+		else e._reply = previousReply
 	}
-	await utils.replyMake(e, sendMsg, 1)
-	let time = (configData.gclogEx || 5) * 60
+	let time = (user.configSign.gclogEx || 5) * 60
 	redis.set(`xiaoyao:gclog:${e.user_id}`, Math.floor(Date.now() / 1000) + time, { //数据写入缓存避免重复请求
 		EX: time
 	});

@@ -14,9 +14,13 @@ class GsCfg {
   /** 通用yaml读取 */
   getfileYaml(path, name) {
     this.cpCfg("config", "config")
-    return YAML.parse(
-      fs.readFileSync(path + name + ".yaml", "utf8")
-    )
+    const raw = fs.readFileSync(path + name + '.yaml', 'utf8')
+    try {
+      return YAML.parse(raw)
+    } catch (err) {
+      const line = err.linePos?.[0]?.line
+      throw new Error(`${name}.yaml 格式错误${line ? `（第 ${line} 行）` : ''}`)
+    }
   }
 
   cpCfg(app, name) {
@@ -400,53 +404,50 @@ class GsCfg {
 
   saveBingStoken(userId, data) {
     const dir = `./plugins/${plugin}/data/yaml/`
-    // 沿用已有文件（可能是历史命名），避免新旧两套文件各存一份
-    let file = this.stokenFilePath(userId)
-    if (lodash.isEmpty(data)) {
-      fs.existsSync(file) && fs.unlinkSync(file)
-      return
-    }
-    // 目录不存在时先创建，否则 writeFileSync 会直接抛异常导致整个绑定流程中断
+    // 保存只合并，删除由 delSytk 显式执行。空角色列表不是删除请求。
+    if (!this.safeUserFile(userId) || lodash.isEmpty(data)) return false
+    const clean = Object.fromEntries(Object.entries(data).filter(([uid, item]) =>
+      this.isValidUid(uid) && lodash.isPlainObject(item) && item.stoken && item.stuid))
+    if (lodash.isEmpty(clean)) return false
+    const file = this.stokenFilePath(userId)
+    const name = file.split(/[\\/]/).pop()
+    let raw
     try {
-      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
+      raw = fs.readFileSync(file, 'utf8')
     } catch (error) {
-      Bot.logger.error(`[stoken保存] 创建目录失败 ${dir}：${error.message}`)
-      return
-    }
-    // 过滤掉非法uid，避免写入 undefined / [object Object] / "1" 这类脏数据
-    let clean = {}
-    for (let [ uid, item ] of Object.entries(data)) {
-      if (!this.isValidUid(uid)) {
-        Bot.logger.debug(`[stoken保存] 跳过非法uid:${uid} (qq:${userId})`)
-        continue
+      if (error.code !== 'ENOENT') {
+        Bot.logger.error(`[stoken保存] ${name} 读取失败，保留原件`)
+        return false
       }
-      clean[uid] = item
     }
-    if (lodash.isEmpty(clean)) return
     let ck = {}
-    if (fs.existsSync(file)) {
+    if (raw !== undefined) {
       try {
-        ck = YAML.parse(fs.readFileSync(file, "utf-8")) || {}
-      } catch (error) {
-        Bot.logger.error(`[stoken保存] 读取 ${userId}.yaml 失败，将重建：${error.message}`)
-        ck = {}
+        ck = YAML.parse(raw)
+        if (!lodash.isPlainObject(ck)) throw new Error()
+        if (Object.hasOwn(ck, 'uid')) {
+          if (!this.isValidUid(ck.uid) || Object.keys(ck).some(key => this.isValidUid(key))) throw new Error()
+          ck = { [ck.uid]: ck }
+        }
+      } catch {
+        Bot.logger.error(`[stoken保存] ${name} 格式异常，保留原件`)
+        return false
       }
-    }
-    // 旧格式（单uid平铺）直接覆盖为新格式
-    if (ck.uid) ck = {}
-    // 顺带清理历史遗留的非法key
-    for (let uid of Object.keys(ck)) {
-      if (!this.isValidUid(uid)) delete ck[uid]
     }
     Object.assign(ck, clean)
-    // 先写临时文件再重命名，避免中断产生半截文件
-    let tmp = `${file}.tmp`
+    const tmp = `${file}.${process.pid}.tmp`
     try {
-      fs.writeFileSync(tmp, YAML.stringify(ck), "utf8")
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(tmp, YAML.stringify(ck), 'utf8')
+      const parsed = YAML.parse(fs.readFileSync(tmp, 'utf8'))
+      if (!lodash.isEqual(parsed, JSON.parse(JSON.stringify(ck)))) throw new Error()
       fs.renameSync(tmp, file)
-      Bot.logger.mark(`[stoken保存] 已写入 ${file}`)
-    } catch (error) {
-      Bot.logger.error(`[stoken保存] 写入 ${file} 失败：${error.message}`)
+      return true
+    } catch {
+      Bot.logger.error(`[stoken保存] ${name} 写入或校验失败`)
+      return false
+    } finally {
+      try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp) } catch {}
     }
   }
 }

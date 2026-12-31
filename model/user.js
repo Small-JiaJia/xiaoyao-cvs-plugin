@@ -16,6 +16,7 @@ import { refreshCk, saveRefreshedCk, applyToUser, findStokenEntry } from './mys/
 import { readLtuids, hasMysUser } from './mys/orm.js'
 import { queueSignPush } from './push.js'
 import { getBan } from './signBan.js'
+import { recordBindingTrust } from './gachaArchive.js'
 
 const _path = process.cwd();
 const plugin = "xiaoyao-cvs-plugin"
@@ -1557,7 +1558,7 @@ export default class user {
                 userId: e.user_id,
                 is_sign: true
             }
-            gsCfg.saveBingStoken(e.user_id, datalist)
+            return gsCfg.saveBingStoken(e.user_id, datalist)
         }
         return true;
     }
@@ -1670,7 +1671,12 @@ export default class user {
                         }
                         continue;
                     }
-                    arr.push(...(result?.data?.list || []))
+                    const gameKey = board?.key === 'genshin' || board?.biz === 'hk4e_cn'
+                        ? 'gs'
+                        : board?.key === 'honkaisr' || board?.biz === 'hkrpg_cn'
+                            ? 'sr'
+                            : board?.key === 'zzz' || board?.biz === 'nap_cn' ? 'zzz' : ''
+                    arr.push(...(result?.data?.list || []).map((s) => ({ ...s, _archiveGame: gameKey })))
                 }
                 return arr
             }
@@ -1704,6 +1710,7 @@ export default class user {
             // 标记本次绑定已经成功写入，供 bindSkCK 判断是否还要提示失败
             let uids = []
             let allData = {}
+            const gameByUid = new Map()
             for (let s of list) {
                 let uid = s.game_uid
                 if (!gsCfg.isValidUid(uid)) {
@@ -1711,6 +1718,7 @@ export default class user {
                     continue
                 }
                 uid = String(uid)
+                gameByUid.set(uid, s._archiveGame || '')
                 uids.push(s.region_name + ':' + uid)
                 allData[uid] = {
                     stuid: this.e?.sk?.get('stuid') || this.e.stuid || respAid,
@@ -1731,10 +1739,39 @@ export default class user {
                 if (!this.e.quietBind) this.e.reply("未查询到有效的游戏角色，绑定失败。请确认账号下已有角色后重新扫码~")
                 return false
             }
-            this.e.bindDone = true
             // 一次性保存，避免循环内反复读写同一个 yaml 文件
-            await gsCfg.saveBingStoken(this.e.user_id, allData)
+            if (!await gsCfg.saveBingStoken(this.e.user_id, allData)) {
+                this.e.bindSaveFailed = true
+                if (!this.e.quietBind) await this.e.reply('stoken 保存失败，请联系主人检查原绑定文件和写入权限。')
+                return false
+            }
+            this.e.bindDone = true
             Bot.logger.mark(`[stoken绑定] 保存成功 qq:${this.e.user_id} 角色数:${Object.keys(allData).length}`)
+            // 绑定流程刚做完 exchange + userGameInfo，直接复用这份服务器结果记录归属信任（零额外请求）
+            try {
+                const groups = new Map()
+                for (const [uid, item] of Object.entries(allData)) {
+                    const gameKey = gameByUid.get(uid)
+                    if (!gameKey || !['gs', 'sr', 'zzz'].includes(gameKey)) continue
+                    const stuid = String(item?.stuid || '')
+                    if (!stuid) continue
+                    if (!groups.has(stuid)) groups.set(stuid, { uids: {}, entry: item })
+                    const grp = groups.get(stuid)
+                    if (!grp.uids[gameKey]) grp.uids[gameKey] = []
+                    grp.uids[gameKey].push(String(uid))
+                    if (!grp.entry?.stoken && item?.stoken) grp.entry = item
+                }
+                for (const [stuid, grp] of groups) {
+                    await recordBindingTrust({
+                        userId: this.e.user_id,
+                        ltuid: stuid,
+                        uidsByGame: grp.uids,
+                        entry: grp.entry,
+                    })
+                }
+            } catch (err) {
+                Bot.logger.warn(`[抽卡归档] 记录归属信任失败：${err?.message || err}`)
+            }
             let msg = `${uids.join('\n')}\nstoken绑定成功您可通过下列指令进行操作:`;
             msg += '\n【#米币查询】查询米游币余额'
             msg += '\n【#mys原神签到】获取米游币'

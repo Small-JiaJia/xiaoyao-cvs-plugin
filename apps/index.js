@@ -9,6 +9,15 @@ import { rule as signRule, sign, bbsSign, cloudSign, seach, cookiesDocHelp, sign
 import { rule as topupLoginRule, qrCodeLogin, UserPassMsg } from "./mhyTopUpLogin.js"
 import { rule as redeemRule, redeemCodeCmd, redeemAutoTask } from "./redeem.js"
 import { pushMessage } from "../model/push.js"
+import {
+  rule as gachaArchiveRule,
+  gachaArchiveAudit,
+  gachaArchiveImport,
+  gachaArchiveExport,
+  gachaArchiveSync,
+  gachaArchiveVerify,
+  gachaArchiveConfirm,
+} from "./gachaArchive.js"
 
 export {
   updateTemp,
@@ -41,7 +50,13 @@ export {
   updCookie,
   DailyNoteTask,
   noteTask,
-  Note
+  Note,
+  gachaArchiveAudit,
+  gachaArchiveImport,
+  gachaArchiveExport,
+  gachaArchiveSync,
+  gachaArchiveVerify,
+  gachaArchiveConfirm
 }
 
 const _path = process.cwd()
@@ -75,7 +90,8 @@ let rule = {
   ...signRule,
   ...adminRule,
   ...topupLoginRule,
-  ...redeemRule
+  ...redeemRule,
+  ...gachaArchiveRule
 }
 
 lodash.forEach(rule, r => {

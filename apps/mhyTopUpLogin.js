@@ -90,6 +90,7 @@ export async function bindSkCK(e, res) {
   // 角色查询失败的提示延迟到 saveSkYaml 之后统一给，避免「提示绑定失败、其实已写入」
   e.quietBind = true
   e.bindDone = false
+  e.bindSaveFailed = false
   try {
     await bindStoken(e, "1")
   } catch (err) {
@@ -122,7 +123,11 @@ export async function bindSkCK(e, res) {
   // #体力 等 ji-plugin 功能直接读 data/yaml/{qq}.yaml 里的 sk，不读数据库。
   // 放在 bing 之后：此时数据库里已有角色 uid，接口查询失败时可以兜底，
   // 避免出现「绑定成功但 sk 没写入」导致 #更新抽卡记录 / #体力 全部失效。
-  const saved = await saveSkYaml(e, res)
+  const saved = e.bindDone || e.bindSaveFailed ? 0 : await saveSkYaml(e, res)
+  if (e.bindSaveFailed) {
+    await e.reply('stoken 保存失败，请联系主人检查原绑定文件和写入权限。')
+    return
+  }
   if (!e.bindDone) {
     if (saved > 0) {
       // 角色接口刚才异常（多为刚 exchange 完的短暂 -100），但 sk 已按数据库记录落盘，
@@ -234,7 +239,11 @@ async function saveSkYaml(e, res) {
         region: s.region
       }
     }
-    await gsCfg.saveBingStoken(e.user_id, allData)
+    if (!Object.keys(allData).length) return 0
+    if (!await gsCfg.saveBingStoken(e.user_id, allData)) {
+      e.bindSaveFailed = true
+      return 0
+    }
     Bot.logger.mark(`[扫码登录] sk 写入完成 qq:${e.user_id} 角色数:${Object.keys(allData).length}`)
     return Object.keys(allData).length
   } catch (err) {

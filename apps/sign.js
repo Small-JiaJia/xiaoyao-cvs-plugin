@@ -107,13 +107,13 @@ export async function signTask(e) {
   return true
 }
 /** 从一段文字里认出游戏名：别名（ys / 崩崩崩 等）也认，长度优先避免「崩坏3」被短别名抢走 */
-function matchGameName(text) {
-  const pool = GameForums
-    .flatMap(f => (Array.isArray(f.otherName) && f.otherName.length ? f.otherName : [f.name])
-      .map(alias => ({ alias: String(alias), name: f.name })))
-    .sort((a, b) => b.alias.length - a.alias.length)
-  const hit = pool.find(x => text.includes(x.alias))
-  return hit ? hit.name : ""
+function matchBanTarget(text) {
+  const alias = BAN_GAME_WORDS.find(word => text.startsWith(word))
+  if (!alias) return null
+  const game = GameForums.find(f => f.name === alias || f.otherName?.includes(alias))
+  const uid = text.slice(alias.length).trim()
+  if (uid && !/^\d{5,}$/.test(uid)) return null
+  return { game: game.name, uid: uid || undefined }
 }
 
 const BAN_TIP = () =>
@@ -157,12 +157,12 @@ export async function signBan(e) {
     return true
   }
 
-  const game = matchGameName(rest)
-  if (!game) {
-    e.reply(`没认出游戏名。\n${BAN_TIP()}`)
+  const target = matchBanTarget(rest)
+  if (!target) {
+    e.reply(`请检查游戏名和角色 UID。\n${BAN_TIP()}`)
     return true
   }
-  const uid = (rest.match(/\d{5,}/) || [])[0]
+  const { game, uid } = target
 
   if (isUnban) {
     const r = removeBan(userId, game, uid)

@@ -30,7 +30,7 @@ export default class note {
     this.isGroup()
     if (!this.isTaskAdmin()) return true
     let userId = this.noteCfg[this.e.group_id].task || []
-    if (!userId.includes(this.e.user_id)) {
+    if (!userId.some(id => String(id) === String(this.e.user_id))) {
       userId.push(this.e.user_id)
     }
     this.noteCfg[this.e.group_id].task = userId
@@ -39,19 +39,25 @@ export default class note {
   }
 
   delNote() {
+    const groupId = this.e.group_id
+    const group = this.noteCfg[groupId]
+    const users = Array.isArray(group?.task) ? group.task : []
+    const task = users.filter(id => String(id) !== String(this.e.user_id))
+    if (task.length === users.length) {
+      this.e.reply('你尚未开启体力推送')
+      return
+    }
+    if (!this.isTaskAdmin()) return
+    const next = { ...this.noteCfg, [groupId]: { ...group, task } }
     try {
-      if (this.noteCfg[this.e.group_id]) {
-        if (!this.isTaskAdmin()) return true
-        let userId = this.noteCfg[this.e.group_id].task || []
-        if (userId.length > 0) {
-          userId.splice(userId.indexOf(this.e.user_id),
-            1) // .join('').replace(new RegExp(`${this.e.user_id}`)).split("")
-          this.noteCfg[this.e.group_id].task = userId
-          this.saveNote(this.noteCfg)
-          this.e.reply("体力推送关闭成功~\n后续将不会为您推送体力")
-        }
-      }
-    } catch (e) {}
+      this.saveNote(next)
+    } catch {
+      Bot.logger.error('[体力推送] note.yaml 保存失败')
+      this.e.reply('关闭体力推送失败，请稍后重试')
+      return
+    }
+    this.noteCfg = next
+    this.e.reply('体力推送关闭成功~\n后续将不会为您推送体力')
   }
 
   updNote() {
@@ -298,7 +304,6 @@ export default class note {
       imgs = objFile
     }
     await Common.render(`dailyNote/${path_url[mb]}`, {
-      save_id: uid,
       uid,
       coinTime_mb2Day,
       coinTime_mb2,
