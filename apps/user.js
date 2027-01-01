@@ -15,8 +15,12 @@ import YAML from 'yaml'
 import User from "../model/user.js"
 import { refreshCk, listAccounts, saveRefreshedCk } from "../model/mys/ckRefresh.js"
 import { withKeyLock } from "../components/asyncLock.js"
-import { absorbLocalIntoArchive, noteGachaSuccess } from "../model/gachaArchive.js"
+import { absorbLocalIntoArchive, noteGachaSuccess, authorizeUserUid } from "../model/gachaArchive.js"
 import { updateOwnerFromLink } from '../model/gachaLink.js'
+import { createGachaUpdateLog, localHistoryNotice } from '../model/gachaUpdate.js'
+import { ensureAuthorizedTargets } from './gachaArchive.js'
+import { renderGachaRecords } from '../model/gachaRecord.js'
+import { createPrivateGachaLog } from '../model/gachaApi.js'
 
 export const rule = {
 	userInfo: {
@@ -161,43 +165,45 @@ async function gcPaylogInner(e) {
 }
 // 宿主 logUrl() 的返回值是统计结果，并不能证明有卡池更新成功。
 async function updateAndArchive(e, GachaLog) {
+	return withKeyLock(`user:${e.user_id}`, () => runUpdateAndArchive(e, GachaLog))
+}
+
+async function runUpdateAndArchive(e, GachaLog) {
 	const fetched = new Map()
-	let uid = ''
+	const coverageByPool = {}
+	const target = { game: e.isSr ? 'sr' : 'gs', uid: String(e.uid), userId: e.user_id }
 	let interrupted = false
 	let attempted = 0
-	class TrackedLog extends GachaLog {
-		async updateLog(...args) {
-			attempted++
-			const result = await super.updateLog(...args)
-			if (this.uid && Number.isInteger(result?.num) && result.num >= 0) {
-				uid = String(this.uid)
-				fetched.set(String(this.type), new Date().toISOString())
-			}
-			return result
-		}
-	}
+	let historyState
+	const assertCurrent = () => { if (!authorizeUserUid(target).ok) throw new Error('账号授权已变化') }
+	const TrackedLog = createGachaUpdateLog(GachaLog, {
+		target, recoverHistory: true, verifiedAuthkey: true,
+		assertCurrent,
+		onAttempt: () => { attempted++ }, onFetched: (pool, coverage) => { fetched.set(pool, new Date().toISOString()); coverageByPool[pool] = coverage },
+		onPrepared: state => { historyState = state },
+	})
 	try {
 		await new TrackedLog(e).logUrl()
 	} catch {
 		interrupted = true
 		Bot.logger.warn('[抽卡归档] 本地更新流程中断')
 	}
-	if (!uid) return '【归档结果】未确认任何卡池更新成功，本次未归档。'
-	e.uid = uid
-	const target = { game: e.isSr ? 'sr' : 'gs', uid, userId: e.user_id }
+	const receipt = text => [localHistoryNotice(historyState), text].filter(Boolean).join('\n')
+	if (!fetched.size) return receipt(`【归档结果】${interrupted ? '更新失败，' : ''}未确认任何卡池更新成功，本次未归档。`)
 	const status = `确认更新 ${fetched.size}/${attempted} 个卡池${interrupted ? '（流程中断）' : ''}`
 	let result
 	try {
-		result = await absorbLocalIntoArchive({ ...target, fetchedPools: Object.fromEntries(fetched) })
+		assertCurrent()
+		result = await absorbLocalIntoArchive({ ...target, fetchedPools: Object.fromEntries(fetched), coverageByPool })
 	} catch {
-		Bot.logger.warn(`[抽卡归档] uid:${uid} 归档失败，请检查本地与归档文件`)
-		return `【归档结果】${status}，归档失败。请私聊发送 #抽卡记录管理 核对。`
+		Bot.logger.warn('[抽卡归档] 归档失败，请检查本地与归档文件')
+		return receipt(`【归档结果】${status}，归档失败。请私聊发送 #抽卡记录管理 核对。`)
 	}
-	if (result.totalAfter == null) return `【归档结果】${status}，本地暂无可归档记录，本次未归档。`
+	if (result.totalAfter == null) return receipt(`【归档结果】${status}，本地暂无可归档记录，本次未归档。`)
 	await noteGachaSuccess(target)
 	const added = result.totalAfter - result.totalBefore
-	if (result.changed) Bot.logger.mark(`[抽卡归档] uid:${uid} 已吸收进归档：${result.totalBefore}→${result.totalAfter}`)
-	return `【归档结果】${status}\n归档成功：${result.totalBefore} → ${result.totalAfter} 条，新增 ${added} 条，同 ID 字段冲突 ${result.conflicts} 条`
+	if (result.changed) Bot.logger.mark(`[抽卡归档] 已吸收进归档：${result.totalBefore}→${result.totalAfter}`)
+	return receipt(`【归档结果】${status}\n归档成功：${result.totalBefore} → ${result.totalAfter} 条，新增 ${added} 条${result.conflicts ? `；${result.conflicts} 条记录内容需核对` : ''}`)
 }
 
 function parseGachaLink(message) {
@@ -228,10 +234,10 @@ function parseGachaLink(message) {
 async function loadGachaHost() {
 	const { default: GachaLog } = await import(`file://${_path}/plugins/genshin/model/gachaLog.js`)
 	const { gcLog } = await import(`file://${_path}/plugins/genshin/apps/gcLog.js`)
-	return { GachaLog, gcLog }
+	return { GachaLog: createPrivateGachaLog(GachaLog), gcLog }
 }
 
-export async function gachaLink(e) {
+export async function gachaLink(e, { render } = {}) {
 	const link = parseGachaLink(e.msg)
 	if (!link || !isV3) return false
 	const previousLogFnc = e.logFnc
@@ -245,7 +251,11 @@ export async function gachaLink(e) {
 			view.e = { ...e, isSr: link.game === 'sr' }
 			const saveId = randomUUID()
 			try {
-				await view.renderImg('genshin', 'html/gacha/gacha-log', { ...data, saveId })
+				if (data.gaps?.length) {
+					const image = await renderGachaRecords(render, data)
+					if (!image) throw new Error('渲染未完成')
+					await e.reply(image)
+				} else await view.renderImg('genshin', 'html/gacha/gacha-log', { ...data, saveId })
 			} catch {
 				Bot.logger.warn('[抽卡归档] 链接更新统计图生成失败')
 				await e.reply('统计图生成失败，更新与归档结果以上方回执为准。')
@@ -293,21 +303,29 @@ async function gclogInner(e) {
 	if (!authkey) {
 		return true;
 	}
-	let url = `https://public-operation-hk4e.mihoyo.com/gacha_info/api/getGachaLog?authkey_ver=1&sign_type=2&auth_appid=webview_gacha&init_type=301&gacha_id=fecafa7b6560db5f3182222395d88aaa6aaac1bc&timestamp=${Math.floor(Date.now() / 1000)}&lang=zh-cn&device_type=mobile&plat_type=ios&region=${e.region}&authkey=${encodeURIComponent(authkey)}&game_biz=hk4e_cn&gacha_type=301&page=1&size=5&end_id=0`
-	e.msg = url
-	// e.reply(e.msg)
-	let sendMsg = [];
-	e.reply("抽卡记录获取中请稍等...")
-	const previousReply = e._reply
-	e._reply = e.reply;
-	e.reply = (msg) => {
-		sendMsg.push(msg)
+	if (!isGet && isV3) {
+		const game = e.isSr ? 'sr' : 'gs'
+		const targets = await ensureAuthorizedTargets(e.user_id, { game, uid: String(e.uid) })
+		if (!targets.authorized.some(t => t.game === game && t.uid === String(e.uid))) {
+			await e.reply('暂时无法确认该角色的账号授权，请稍后重试或重新扫码绑定。')
+			return true
+		}
 	}
+	let url = `https://public-operation-hk4e.mihoyo.com/gacha_info/api/getGachaLog?authkey_ver=1&sign_type=2&auth_appid=webview_gacha&init_type=301&gacha_id=fecafa7b6560db5f3182222395d88aaa6aaac1bc&timestamp=${Math.floor(Date.now() / 1000)}&lang=zh-cn&device_type=mobile&plat_type=ios&region=${e.region}&authkey=${encodeURIComponent(authkey)}&game_biz=hk4e_cn&gacha_type=301&page=1&size=5&end_id=0`
+	const previousMsg = e.msg
+	const previousPrivate = e.isPrivate
+	const previousReply = e.reply
+	const previousBackupReply = e._reply
+	let sendMsg = [];
 	try {
+		e.msg = url
+		await e.reply("抽卡记录获取中请稍等...")
+		e._reply = previousReply
+		e.reply = (msg) => { sendMsg.push(msg) }
 		if (isGet) {
 			sendMsg.push(`uid:${e.uid}`, e.msg)
 		} else if (isV3) {
-			const { default: GachaLog } = await import(`file://${_path}/plugins/genshin/model/gachaLog.js`)
+			const { GachaLog } = await loadGachaHost()
 			const receipt = await updateAndArchive(e, GachaLog)
 			sendMsg.push(receipt)
 		} else {
@@ -318,9 +336,11 @@ async function gclogInner(e) {
 		}
 		await utils.replyMake(e, sendMsg, 0)
 	} finally {
-		e.reply = e._reply
-		if (previousReply === undefined) delete e._reply
-		else e._reply = previousReply
+		e.msg = previousMsg
+		e.isPrivate = previousPrivate
+		e.reply = previousReply
+		if (previousBackupReply === undefined) delete e._reply
+		else e._reply = previousBackupReply
 	}
 	let time = (user.configSign.gclogEx || 5) * 60
 	redis.set(`xiaoyao:gclog:${e.user_id}`, Math.floor(Date.now() / 1000) + time, { //数据写入缓存避免重复请求

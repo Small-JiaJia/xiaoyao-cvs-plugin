@@ -4,7 +4,7 @@
  * 约定见 docs/抽卡记录归档与归属方案.md：
  * - archive 存 `data/gachaArchive/<game>/<uid>/<pool>.json`
  * - 本地目录 `data/gachaJson/<user_id>/<uid>/`（gs）与 `data/srJson/...`（sr）兼容 genshin 读取
- * - 手动同步或小助手兼容调用可写回当前身份，不做自动快照或定时拉取
+ * - 本人主动更新前补齐本机历史；小助手兼容调用可写回当前身份，不做自动快照或定时拉取
  * - 模块 import 阶段无 IO 副作用；路径/锁都只在调用时处理
  */
 
@@ -12,6 +12,7 @@ import fs from "node:fs"
 import path from "node:path"
 import crypto from "node:crypto"
 import YAML from "yaml"
+import { analyseGachaHistory, appendCoverage, normalizeCoverage } from './gachaHistory.js'
 import { withKeyLock } from "../components/asyncLock.js"
 import {
   normalizeStoredRecord,
@@ -98,7 +99,7 @@ function listNumericPoolFiles(dir) {
  * strict=false：跳过坏文件并记录 invalid（盘点/其他别名目录用）
  */
 export function readPoolDir(dir, { game, uid, strict = true } = {}) {
-  const out = { dir, exists: fs.existsSync(dir), pools: {}, invalid: [], summaries: 0 }
+  const out = { dir, exists: fs.existsSync(dir), pools: {}, invalid: [], summaries: 0, correctedPools: [] }
   if (!out.exists) return out
   for (const { pool, file } of listNumericPoolFiles(dir)) {
     try {
@@ -113,10 +114,12 @@ export function readPoolDir(dir, { game, uid, strict = true } = {}) {
       }
       if (!Array.isArray(data)) throw new Error("内容不是记录数组")
       // 第三方插件生成的占位记录（如 xhh 的 xhh_ph）不是真实抽卡，不进归档
-      const realData = data.filter((r) => !(r && typeof r === "object" && r.xhh_ph))
+      const realData = data.filter((r) => !(r && typeof r === "object" && (r.xhh_ph || r._xhhPlaceholder)))
+      if (realData.some(r => r?.uid && String(r.uid) !== String(uid))) throw new Error('记录角色不匹配')
       const records = realData.map((r) => normalizeStoredRecord(r, { game, uid, pool }))
       validateRecordList(records, `池 ${pool}`)
       out.pools[pool] = records
+      if (records.some((record, i) => record.item_type !== String(realData[i].item_type ?? ''))) out.correctedPools.push(pool)
     } catch (err) {
       const duplicate = err?.code === 'DUPLICATE_GACHA_ID'
       const reason = duplicate ? '存在重复 ID' : err instanceof SyntaxError ? 'JSON 格式错误' : '无法读取或记录格式不合法'
@@ -242,6 +245,12 @@ function readManifest(game, uid, opts = {}) {
   }
 }
 
+export function readGachaCoverage(target) {
+  if (!authorizeUserUid(target).ok) return {}
+  const raw = readManifest(target.game, target.uid, target)?.fetchCoverageByPool || {}
+  return Object.fromEntries(Object.entries(raw).map(([pool, ranges]) => [pool, normalizeCoverage(ranges)]))
+}
+
 function countRecords(pools) {
   return Object.values(pools).reduce((n, list) => n + list.length, 0)
 }
@@ -264,8 +273,12 @@ function updateManifest(game, uid, pools, opts, operation) {
   const history = Array.isArray(prev.history) ? prev.history.slice(-19) : []
   history.push({ at: updatedAt, action: operation.action, before: operation.before, after: countRecords(pools) })
   const lastFetchByPool = { ...prev.lastFetchByPool }
+  const fetchCoverageByPool = { ...prev.fetchCoverageByPool }
   for (const [pool, at] of Object.entries(operation.fetchedPools || {})) {
-    if (poolInfo[pool]?.count) lastFetchByPool[pool] = at
+    if (/^\d+$/.test(pool) && pool !== uid && Number.isFinite(Date.parse(at))) {
+      lastFetchByPool[pool] = at
+      fetchCoverageByPool[pool] = appendCoverage(fetchCoverageByPool[pool], operation.coverageByPool?.[pool], pools[pool] || [])
+    }
   }
   const manifest = {
     version: 1,
@@ -274,6 +287,7 @@ function updateManifest(game, uid, pools, opts, operation) {
     updatedAt,
     history,
     lastFetchByPool,
+    fetchCoverageByPool,
     pools: poolInfo,
     sources: allSources,
   }
@@ -306,7 +320,7 @@ function writeArchivePools(game, uid, mergedPools, previousPools, opts, operatio
     if (!/^\d+$/.test(pool) || pool === uid) throw new Error('卡池编号无效或与汇总文件重名')
     const prevText = JSON.stringify(previousPools?.[pool] || [])
     const nextText = JSON.stringify(list)
-    if (prevText === nextText) continue
+    if (prevText === nextText && !operation.correctedPools?.includes(pool)) continue
     const prevCount = previousPools?.[pool]?.length || 0
     if (list.length < prevCount) {
       throw new Error(`池 ${pool} 合并后条数减少（${prevCount}→${list.length}），拒绝写入`)
@@ -330,14 +344,14 @@ function writeArchivePools(game, uid, mergedPools, previousPools, opts, operatio
  * 吸收当前发送者目录的新记录进 archive（#更新抽卡记录 后调用）：
  * 只写 archive，不改本地目录、不写其他别名目录。
  */
-export async function absorbLocalIntoArchive({ game, uid, userId, rootDir, yamlDir, fetchedPools = {} } = {}) {
+export async function absorbLocalIntoArchive({ game, uid, userId, rootDir, yamlDir, fetchedPools = {}, coverageByPool = {} } = {}) {
   const g = assertGame(game)
   const U = assertUid(uid)
   const user = assertUserId(userId)
   const opts = { rootDir, yamlDir }
   return withKeyLock(`gachaArchive:${g.key}:${U}`, async () => {
     const local = readPoolDir(localUidDir(g.key, user, U, opts), { game: g.key, uid: U, strict: true })
-    if (!countRecords(local.pools)) {
+    if (!countRecords(local.pools) && !Object.keys(fetchedPools).length) {
       return { game: g.key, uid: U, changed: false, message: "本地暂无可吸收的抽卡记录", pools: {} }
     }
     const archive = readArchive(g.key, U, opts)
@@ -353,7 +367,7 @@ export async function absorbLocalIntoArchive({ game, uid, userId, rootDir, yamlD
       stats[pool] = { before: before.length, after: after.length, added: after.length - before.length }
     }
     const changedPools = writeArchivePools(g.key, U, merged, archive.pools, opts, {
-      action: 'update', sources: [user], fetchedPools,
+      action: 'update', sources: [user], fetchedPools, coverageByPool, correctedPools: archive.correctedPools,
     })
     return {
       game: g.key, uid: U, changed: changedPools.length > 0, changedPools, pools: stats,
@@ -363,47 +377,79 @@ export async function absorbLocalIntoArchive({ game, uid, userId, rootDir, yamlD
   })
 }
 
-/**
- * 手动全量同步（抽卡记录管理中确认后调用）：
- * 汇总该 UID 所有别名目录 + archive 的并集，写 archive，并写回当前发起者目录。
- */
+function collectLocalHistory(game, uid, user, opts) {
+  const aliases = listAliasUserDirs(game, uid, opts)
+  const aliasReports = []
+  const allSourcePools = []
+  const allSources = new Set([user])
+  for (const alias of aliases) {
+    allSources.add(alias.userId)
+    const read = readPoolDir(alias.dir, { game, uid, strict: alias.userId === user })
+    allSourcePools.push(read.pools)
+    if (read.invalid.length) {
+      aliasReports.push({
+        userId: alias.userId,
+        invalid: read.invalid.map((x) => `${x.pool}.json: ${x.reason}`),
+      })
+    }
+  }
+  const archive = readArchive(game, uid, opts)
+  const merged = { ...archive.pools }
+  const allPoolNames = new Set([
+    ...Object.keys(archive.pools),
+    ...allSourcePools.flatMap((p) => Object.keys(p)),
+  ])
+  for (const pool of allPoolNames) {
+    const lists = [archive.pools[pool] || []]
+    for (const src of allSourcePools) if (src[pool]) lists.push(src[pool])
+    let mergedList = lists[0] || []
+    for (const list of lists.slice(1)) mergedList = mergeImportedRecords(mergedList, list)
+    validateRecordList(mergedList, `池 ${pool}`)
+    merged[pool] = mergedList
+  }
+  return { aliases, aliasReports, allSources, archive, merged }
+}
+
+/** 本人更新前恢复已有历史；只写有差异的本人池文件，不伪造拉取或归档成功。调用方持有账号锁。 */
+export async function prepareGachaUpdate({ game, uid, userId, rootDir, yamlDir } = {}) {
+  const g = assertGame(game)
+  const U = assertUid(uid)
+  const user = assertUserId(userId)
+  const opts = { rootDir, yamlDir }
+  return withKeyLock(`gachaArchive:${g.key}:${U}`, async () => {
+    const auth = authorizeUserUid({ ...opts, game: g.key, uid: U, userId: user })
+    if (!auth.ok) return { ok: false, reason: auth.reason }
+    const { merged, aliasReports } = collectLocalHistory(g.key, U, user, opts)
+    const dir = localUidDir(g.key, user, U, opts)
+    const local = readPoolDir(dir, { game: g.key, uid: U, strict: true })
+    const current = local.pools
+    const changedPools = []
+    let added = 0
+    // 全部池先校验，再开始写；单文件替换原子，多文件中途失败不回滚已补齐的池。
+    for (const [pool, rows] of Object.entries(merged)) {
+      if (!/^\d+$/.test(pool) || pool === U || rows.length < (current[pool]?.length || 0)) throw new Error('历史合并校验失败')
+      if (JSON.stringify(rows) === JSON.stringify(current[pool] || []) && !local.correctedPools.includes(pool)) continue
+      changedPools.push(pool)
+      added += rows.length - (current[pool]?.length || 0)
+    }
+    for (const pool of changedPools) {
+      if (!authorizeUserUid({ ...opts, game: g.key, uid: U, userId: user }).ok) throw new Error('账号授权已变化')
+      atomicWriteJson(path.join(dir, `${pool}.json`), merged[pool])
+    }
+    return { ok: true, added, changedPools, skippedSources: aliasReports.length }
+  })
+}
+
+/** 本机历史合并核心，供已有的小助手兼容调用使用；不是聊天指令。 */
 export async function syncArchiveToUser({ game, uid, userId, rootDir, yamlDir } = {}) {
   const g = assertGame(game)
   const U = assertUid(uid)
   const user = assertUserId(userId)
   const opts = { rootDir, yamlDir }
   return withKeyLock(`gachaArchive:${g.key}:${U}`, async () => {
-    const aliases = listAliasUserDirs(g.key, U, opts)
-    const aliasReports = []
-    const allSourcePools = []
-    const allSources = new Set([user])
-    for (const alias of aliases) {
-      allSources.add(alias.userId)
-      const read = readPoolDir(alias.dir, { game: g.key, uid: U, strict: alias.userId === user })
-      allSourcePools.push(read.pools)
-      if (read.invalid.length) {
-        aliasReports.push({
-          userId: alias.userId,
-          invalid: read.invalid.map((x) => `${x.pool}.json: ${x.reason}`),
-        })
-      }
-    }
-    const archive = readArchive(g.key, U, opts)
-    const merged = { ...archive.pools }
-    const allPoolNames = new Set([
-      ...Object.keys(archive.pools),
-      ...allSourcePools.flatMap((p) => Object.keys(p)),
-    ])
-    for (const pool of allPoolNames) {
-      const lists = [archive.pools[pool] || []]
-      for (const src of allSourcePools) if (src[pool]) lists.push(src[pool])
-      let mergedList = lists[0] || []
-      for (const list of lists.slice(1)) mergedList = mergeImportedRecords(mergedList, list)
-      validateRecordList(mergedList, `池 ${pool}`)
-      merged[pool] = mergedList
-    }
+    const { aliases, aliasReports, allSources, archive, merged } = collectLocalHistory(g.key, U, user, opts)
     const changedPools = writeArchivePools(g.key, U, merged, archive.pools, opts, {
-      action: 'sync', sources: [...allSources], outDir: localUidDir(g.key, user, U, opts),
+      action: 'sync', sources: [...allSources], outDir: localUidDir(g.key, user, U, opts), correctedPools: archive.correctedPools,
     })
     return {
       game: g.key,
@@ -513,6 +559,7 @@ export function auditUid({ game, uid, currentUserId = "", rootDir } = {}) {
   const g = assertGame(game)
   const U = assertUid(uid)
   const opts = { rootDir }
+  const manifest = readManifest(game, U, opts)
   const aliases = listAliasUserDirs(g.key, U, opts)
   const archive = readPoolDir(archiveGameDir(g.key, U, opts), { game: g.key, uid: U, strict: false })
   const aliasData = new Map()
@@ -526,7 +573,8 @@ export function auditUid({ game, uid, currentUserId = "", rootDir } = {}) {
     for (const { pool, kind } of read.invalid) invalid.push({ pool, kind, source })
   }
   const currentPools = currentUserId ? (aliasData.get(currentUserId) || {}) : {}
-  const poolNames = new Set([...Object.keys(archive.pools), ...Object.keys(currentPools)])
+  const poolNames = new Set([...Object.keys(archive.pools), ...Object.keys(currentPools),
+    ...Object.keys(manifest?.fetchCoverageByPool || {}).filter(pool => /^\d+$/.test(pool) && pool !== U)])
   for (const pools of aliasData.values()) for (const p of Object.keys(pools)) poolNames.add(p)
   const pools = {}
   const health = emptyHealth()
@@ -556,9 +604,9 @@ export function auditUid({ game, uid, currentUserId = "", rootDir } = {}) {
       onlyCurrent: cur.length - common,
       newest: times.length ? times[times.length - 1] : "",
       oldest: times.length ? times[0] : "",
+      gaps: analyseGachaHistory(cur, { coverage: manifest?.fetchCoverageByPool?.[pool] }).gaps,
     }
   }
-  const manifest = readManifest(game, U, opts)
   return {
     game: g.key, uid: U,
     archiveCount: archive.invalid.length ? null : countRecords(archive.pools),
@@ -594,7 +642,7 @@ export async function importIntoArchive({ game, uid, recordsByPool, userId = "",
       stats[pool] = { before: before.length, after: after.length, added: after.length - before.length }
     }
     const changedPools = writeArchivePools(g.key, U, merged, archive.pools, opts, {
-      action: 'import', sources: userId ? [userId] : [],
+      action: 'import', sources: userId ? [userId] : [], correctedPools: archive.correctedPools,
     })
     return {
       game: g.key, uid: U, changedPools, pools: stats,

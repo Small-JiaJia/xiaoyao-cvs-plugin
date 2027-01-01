@@ -1,0 +1,17 @@
+.card_list .item.gap-tile {
+  width: 70px;
+  flex: 0 0 70px;
+  background: #fff5d7;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  color: #87611b;
+}
+.gap-tile strong { font: 11px "HYWenHei-55W", sans-serif; margin-bottom: 7px; }
+.gap-tile time { font: 8px/1.5 Arial, sans-serif; }
+.gap-tile .gap-to { font: 8px/1.1 Arial, sans-serif; color: #aa8741; }
+.gap-tile small { font: 7px/1.5 sans-serif; color: #8d733d; margin-top: 5px; }
+.card_list .item .num_name.uncertain { background: #e5e7e9; color: #40464c; bottom: 0; height: auto; }
+.gap-note { font-size: 10px; color: #92722d; text-align: center; padding: 0 10px 9px 0; }
+.stat-note { font-size: 9px; color: #888; text-align: center; padding: 0 10px 4px 0; }

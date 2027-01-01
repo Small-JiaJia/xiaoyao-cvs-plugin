@@ -1,5 +1,5 @@
 /**
- * 抽卡记录管理：只读首页、同步历史、导入文件、导出文件。
+ * 抽卡记录管理：只读首页、导入文件、导出文件。历史在本人更新时自动补齐。
  */
 
 import fs from "node:fs"
@@ -12,7 +12,6 @@ import { withKeyLock } from "../components/asyncLock.js"
 import {
   GAME_INFO,
   absorbLocalIntoArchive,
-  syncArchiveToUser,
   auditForUser,
   importIntoArchive,
   authorizeUserUid,
@@ -166,7 +165,7 @@ function listAuthorizedTargets(userId, { game = "", uid = "" } = {}) {
   return { authorized, rejected }
 }
 
-async function ensureAuthorizedTargets(userId, { game = '', uid = '' } = {}) {
+export async function ensureAuthorizedTargets(userId, { game = '', uid = '' } = {}) {
   return withKeyLock(`user:${userId}`, async () => {
     const cache = new Map()
     const failures = new Map()
@@ -199,7 +198,7 @@ async function ensureAuthorizedTargets(userId, { game = '', uid = '' } = {}) {
 
 function authReasonText(reason) {
   switch (reason) {
-    case "not_bound": return "当前身份没有该 UID 的 yaml stoken，请重新绑定"
+    case "not_bound": return "该角色尚未绑定，请先扫码绑定账号"
     case "unverified": return "账号授权尚未确认或凭据已变化，请重新扫码绑定后重试"
     case "uid_not_in_trust": return "账号授权未包含该角色，请重新扫码绑定后重试"
     case "invalid_uid": return "UID 无效"
@@ -208,57 +207,71 @@ function authReasonText(reason) {
 }
 
 function displayTime(value) {
-  if (typeof value !== 'string' || !Number.isFinite(Date.parse(value))) return '未知'
+  if (typeof value !== 'string' || !Number.isFinite(Date.parse(value))) return ''
   return new Date(value).toLocaleString('zh-CN', { hour12: false })
 }
 
-function healthLines(rep) {
-  const count = n => n == null ? '未知' : `${n} 条`
-  const lines = [`\n${GAME_INFO[rep.game].label} UID ${rep.uid}`]
-  if (rep.invalid.length) {
-    const issues = rep.invalid.slice(0, 5).map(({ pool, kind }) => {
-      const reason = kind === 'duplicate' ? '重复 ID' : kind === 'merge' ? '无法合并' : '不可读'
-      return `池 ${pool} ${reason}`
-    })
-    lines.push(`异常 ${rep.invalid.length} 项：${issues.join('、')}。请保留原文件并先排查。`)
+function poolLabel(game, pool) {
+  const names = game === 'sr' ? {
+    1: '常驻跃迁', 2: '新手跃迁', 11: '角色活动跃迁', 12: '光锥活动跃迁',
+    21: '角色联动跃迁', 22: '光锥联动跃迁',
+  } : {
+    100: '新手祈愿', 200: '常驻祈愿', 301: '角色活动祈愿', 400: '角色活动祈愿',
+    302: '武器活动祈愿', 500: '集录祈愿', 1000: '常驻颂愿', 2000: '活动颂愿',
   }
-  if (rep.localOnly) {
-    lines.push(`仅本地：${count(rep.currentCount)}。${authReasonText(rep.reason)}`)
-    return lines
-  }
-  lines.push(`当前 ${count(rep.currentCount)} / 归档 ${count(rep.archiveCount)} / 并集 ${count(rep.unionCount)}`)
-  const h = rep.health
-  if (h) {
-    lines.push(`可补回 ${h.recoverable} 条 / 尚未归档 ${h.unarchived} 条`)
-    lines.push(`单身份持有 ${h.singleUser} 条（其中已归档 ${h.singleUserArchived} 条）`)
-    lines.push(`仅归档 ${h.archiveOnly} 条 / 单份可读副本 ${h.singleCopy} 条`)
-    lines.push(`同 ID 字段冲突 ${h.conflicts} 条 / 临时 ID 或简表匹配 ${h.weak} 条`)
-  } else {
-    lines.push('部分来源异常，差异与冗余度未知')
-  }
-  if (rep.summaries) lines.push(`已跳过 ${rep.summaries} 份汇总导出`)
-  const pools = Object.entries(rep.pools)
-  const latest = pools.map(([, p]) => p.newest).filter(Boolean).sort().at(-1)
+  return Object.hasOwn(names, pool) ? names[pool] : `其他卡池（${pool}）`
+}
+
+function healthView(rep) {
+  const count = n => Number.isInteger(n) && n >= 0 ? n.toLocaleString('zh-CN') : '无法统计'
+  // 未授权的角色只展示本人本地信息，不把跨身份报告带进模板。
+  const pools = rep.localOnly ? [] : Object.entries(rep.pools || {})
   const earliest = pools.map(([, p]) => p.oldest).filter(Boolean).sort()[0]
-  if (latest) lines.push(`可读记录：${earliest} 至 ${latest}`)
-  const method = rep.method === 'live' ? '绑定或验证' : rep.method === 'gacha' ? '抽卡更新' : '历史'
-  lines.push(`归档摘要更新：${displayTime(rep.updatedAt)}`)
-  lines.push(`账号授权：${displayTime(rep.verifiedAt)}（${method}）`)
-  if (pools.length) lines.push('各池：当前 / 归档 / 并集 · 最近成功拉取')
-  for (const [pool, p] of pools.slice(0, 15)) {
-    lines.push(`池 ${pool}：${p.currentCount} / ${p.archiveCount} / ${p.unionCount} · ${displayTime(rep.lastFetchByPool[pool])}`)
+  const latest = pools.map(([, p]) => p.newest).filter(Boolean).sort().at(-1)
+  const fetched = rep.localOnly ? [] : Object.values(rep.lastFetchByPool || {})
+    .filter(value => typeof value === 'string' && Number.isFinite(Date.parse(value)))
+    .sort((a, b) => Date.parse(a) - Date.parse(b))
+  const notices = []
+  if (rep.invalid?.length) notices.push('部分记录无法读取或存在重复，请保留原文件并检查')
+  if (rep.localOnly) notices.push(authReasonText(rep.reason))
+  else if (!rep.health && !rep.invalid?.length) notices.push('部分记录无法核对，暂不能计算可补回数量')
+  if (!rep.localOnly && rep.health?.conflicts) notices.push(`有 ${count(rep.health.conflicts)} 条记录内容不一致，需核对来源`)
+  if (!rep.localOnly && rep.health?.weak) notices.push(`有 ${count(rep.health.weak)} 条记录缺少官方编号，去重结果需留意`)
+  const recoverable = !rep.localOnly && rep.health ? count(rep.health.recoverable) : ''
+  const unarchived = !rep.localOnly && rep.health?.unarchived > 0 ? count(rep.health.unarchived) : ''
+  return {
+    gameLabel: rep.game === 'sr' ? '崩坏：星穹铁道' : '原神', uid: String(rep.uid),
+    currentCount: count(rep.currentCount), archiveCount: rep.localOnly ? '' : count(rep.archiveCount),
+    recoverable, unarchived, notice: notices.join('；'),
+    status: rep.localOnly ? '待确认账号授权' : notices.length ? '需要检查' : unarchived ? '有记录待归档' : recoverable !== '0' && recoverable ? '有历史记录可补入本地' : rep.unionCount > 0 ? '当前记录已归档' : '暂无已保存记录',
+    attention: notices.length > 0,
+    range: earliest && latest ? `${earliest.slice(0, 10)} 至 ${latest.slice(0, 10)}` : '',
+    lastUpdated: fetched.length ? displayTime(fetched.at(-1)) : '',
+    pools: pools.map(([pool, p]) => ({ name: poolLabel(rep.game, pool), currentCount: count(p.currentCount), archiveCount: count(p.archiveCount),
+      gaps: (p.gaps || []).map(({ from, to }) => ({ from: String(from).slice(0, 10), to: String(to).slice(0, 10) })),
+    })),
   }
-  if (pools.length > 15) lines.push('其余卡池明细已省略')
-  const actions = { update: '更新归档', sync: '同步', import: '导入' }
-  for (const item of rep.history.slice().reverse()) {
-    if (!Object.hasOwn(actions, item?.action) || !Number.isInteger(item.before) || !Number.isInteger(item.after)) continue
-    lines.push(`最近操作：${displayTime(item.at)} ${actions[item.action]} ${item.before} → ${item.after} 条`)
+}
+
+function healthLines(view) {
+  const lines = [`${view.gameLabel} · UID ${view.uid}`, `全部卡池：当前记录 ${view.currentCount}${view.archiveCount ? ` / 已归档 ${view.archiveCount}` : ''}`]
+  if (view.recoverable && view.recoverable !== '0') lines.push(`可向本地补入 ${view.recoverable} 条历史记录`)
+  if (view.unarchived) lines.push(`待归档 ${view.unarchived} 条`)
+  if (view.notice) lines.push(view.notice)
+  if (view.pools.length) {
+    lines.push('卡池：当前 / 已归档')
+    for (const p of view.pools) {
+      lines.push(`${p.name}：${p.currentCount} / ${p.archiveCount}`)
+      if (p.gaps.length) lines.push(`完整性未核实：${p.gaps.map(g => `${g.from} ~ ${g.to}`).join('；')}`)
+    }
   }
+  if (view.range) lines.push(`记录范围 ${view.range}`)
+  if (view.lastUpdated) lines.push(`最近更新 ${view.lastUpdated}`)
   return lines
 }
 
 /** 只读盘点 */
-export async function gachaArchiveAudit(e) {
+export async function gachaArchiveAudit(e, { render } = {}) {
   if (!(await checkPrivileged(e))) return true
   const { game, uid } = parseTokens(cmdArgs(e, '抽卡记录管理'))
   let reports
@@ -269,19 +282,22 @@ export async function gachaArchiveAudit(e) {
     return true
   }
   if (!reports.length) {
-    await e.reply("没有找到你的本地抽卡记录或归档记录（只读盘点）")
+    await e.reply('暂无已保存的抽卡记录')
     return true
   }
-  const lines = ['【抽卡归档健康检查】只读', '只统计已收集记录，不能证明历史完整。同机副本不等于离线备份。']
   for (const rep of reports) {
-    const block = healthLines(rep)
-    if (lines.length + block.length > 80) {
-      lines.push('其余角色已省略，请指定游戏和 UID 盘点')
-      break
+    const view = healthView(rep)
+    const pages = Math.max(1, Math.ceil(view.pools.length / 12))
+    for (let page = 0; page < pages; page++) {
+      const data = { ...view, pools: view.pools.slice(page * 12, (page + 1) * 12), pageLabel: pages > 1 ? `${page + 1} / ${pages}` : '' }
+      let image
+      try {
+        if (typeof render === 'function') image = await render('gacha', 'manage', data, 'png')
+      } catch { /* 渲染异常只回退短文字，不回显含路径的异常原文。 */ }
+      if (image) await e.reply(image)
+      else await e.reply([...healthLines(data), '仅统计已保存记录，不代表全部历史'].join('\n'))
     }
-    lines.push(...block)
   }
-  await e.reply(lines.join("\n"))
   return true
 }
 
@@ -297,25 +313,25 @@ function getSession(e) {
   return null
 }
 
-const MENU = '【抽卡记录管理】\n1. 同步历史\n2. 导入文件\n3. 导出文件\n回复序号选择，回复「取消」退出（5 分钟内有效）'
+const MENU = '【抽卡记录管理】\n1. 导入文件\n2. 导出文件\n回复序号选择，回复「取消」退出（5 分钟内有效）'
 
-export async function gachaArchiveManage(e) {
-  return withKeyLock(`gachaManage:${pendingKey(e)}`, () => manage(e))
+export async function gachaArchiveManage(e, options = {}) {
+  return withKeyLock(`gachaManage:${pendingKey(e)}`, () => manage(e, options))
 }
 
-async function manage(e) {
+async function manage(e, options) {
   if (!(await checkPrivileged(e))) return true
   clearPending(e)
   sessions.delete(pendingKey(e))
   const args = cmdArgs(e, '抽卡记录管理')
-  const match = /^(同步历史|导入文件|导出文件)(?:\s+([\s\S]*))?$/.exec(args)
+  const match = /^(导入文件|导出文件)(?:\s+([\s\S]*))?$/.exec(args)
   const filters = match ? match[2] || '' : args
   if (match) return runAction(e, match[1], filters)
-  if (args && !parseTokens(args).game && !parseTokens(args).uid) {
+  if (args && (/同步历史/.test(args) || (!parseTokens(args).game && !parseTokens(args).uid))) {
     await e.reply('未识别的管理操作，请发送 #抽卡记录管理')
     return true
   }
-  await gachaArchiveAudit(e)
+  await gachaArchiveAudit(e, options)
   setSession(e, { mode: 'menu', filters })
   try { await e.reply(MENU) } catch (err) { sessions.delete(pendingKey(e)); throw err }
   return true
@@ -325,7 +341,6 @@ async function runAction(e, action, args = '') {
   clearPending(e)
   sessions.delete(pendingKey(e))
   const ev = { ...e, msg: args }
-  if (action === '同步历史') return gachaArchiveSync(ev)
   if (action === '导出文件') return gachaArchiveExport(ev)
   if (hasFile(e) || /https?:\/\//i.test(args)) return gachaArchiveImport(ev)
   setSession(e, { mode: 'import', filters: args })
@@ -343,7 +358,7 @@ async function consumeContext(e) {
   if (!session) return false
   const text = String(e.msg || '').trim()
   if (session.mode === 'menu') {
-    const action = { 1: '同步历史', 2: '导入文件', 3: '导出文件' }[text]
+    const action = { 1: '导入文件', 2: '导出文件' }[text]
     if (!action) return false
     if (!(await checkPrivileged(e))) return true
     return runAction(e, action, session.filters)
@@ -478,7 +493,7 @@ export async function gachaArchiveImport(e) {
     for (const t of targets.values()) {
       const total = Object.values(t.recordsByPool).reduce((n, l) => n + l.length, 0)
       const poolText = Object.entries(t.recordsByPool)
-        .filter(([, l]) => l.length).map(([p, l]) => `${p}:${l.length}`).join(" / ")
+        .filter(([, l]) => l.length).map(([p, l]) => `${poolLabel(t.game, p)} ${l.length} 条`).join('、')
       lines.push(`\n${GAME_INFO[t.game]?.label || t.game} UID ${t.uid}：${total} 条（${poolText || "无"}）`)
       if (t.warnings.length) lines.push(`提示：${[...new Set(t.warnings)].slice(0, 4).join("；")}`)
     }
@@ -502,7 +517,7 @@ export async function gachaArchiveImport(e) {
             out.push(`${GAME_INFO[t.game]?.label || t.game} UID ${t.uid}：归档 ${res.totalBefore} → ${res.totalAfter}（新增${Math.max(0, added)}条）`)
           } catch { out.push(`UID ${t.uid} 导入失败：${errorReply()}`) }
         }
-        await ev.reply(`导入结果：\n${out.join("\n")}\n本地抽卡文件未改动；需要补回当前目录时请在 #抽卡记录管理 中选择「同步历史」`)
+        await ev.reply(`导入结果：\n${out.join("\n")}\n下次本人更新抽卡记录时，会自动补回已导入的历史。`)
       },
     })
     await e.reply(lines.join("\n"))
@@ -574,61 +589,6 @@ async function sendExport(e, { game, uid, format }) {
       }
     }
   })
-  return true
-}
-
-/** 手动同步：展示风险说明并要求确认 */
-export async function gachaArchiveSync(e) {
-  if (!(await checkPrivileged(e))) return true
-  clearPending(e)
-  const args = String(e.msg || '')
-  const { game, uid } = parseTokens(args)
-  const { authorized, rejected } = await ensureAuthorizedTargets(e.user_id, { game, uid })
-  const targets = [...new Map(authorized.map(t => [`${t.game}:${t.uid}`, { game: t.game, uid: t.uid }])).values()]
-  if (!authorized.length) {
-    const reasons = rejected.slice(0, 5).map((r) => `UID ${r.uid}：${authReasonText(r.reason)}`)
-    await e.reply(`没有可同步的 UID。\n${reasons.join("\n") || "请先扫码绑定账号"}`)
-    return true
-  }
-  const lines = [
-    "【同步历史 · 确认】",
-    game || uid ? "范围：按指定游戏或 UID 筛选已授权角色。" : "范围：当前身份全部已授权的原神、星铁角色，一次确认集中同步。",
-    "复用账号授权；只在缺少有效授权时补验，不向官方拉取抽卡记录。",
-    "将把所选 UID 的归档与所有别名目录的并集写回你当前身份目录，可能补入本地此前没有的老记录；字段形态可能混用规范化/原始接口两种。",
-    "不会删除归档里的记录；如需离线留存，建议先执行现有 #导出记录 或手动复制 data/gachaJson、data/srJson 目录。",
-    "若当前身份刚用提瓦特小助手覆盖过本地或删除过本地记录，同步会按并集补回归档历史，属预期行为。",
-    "",
-    `目标（${targets.length} 个）：`,
-    ...targets.map((t) => `- ${GAME_INFO[t.game]?.label || t.game} UID ${t.uid}`),
-    ...rejected.slice(0, 5).map(r => `已跳过 UID ${r.uid}：${authReasonText(r.reason)}`),
-    "",
-    "回复「确认」执行，「取消」放弃（5 分钟内有效）",
-  ]
-  setPending(e, {
-    action: "sync",
-    run: async (ev) => {
-      if (!(await checkPrivileged(ev))) return
-      const out = []
-      for (const t of targets) {
-        try {
-          const auth = authorizeUserUid({ userId: ev.user_id, game: t.game, uid: t.uid })
-          if (!auth.ok) {
-            out.push(`${GAME_INFO[t.game]?.label || t.game} UID ${t.uid} 已跳过：${authReasonText(auth.reason)}`)
-            continue
-          }
-          const res = await syncArchiveToUser({ game: t.game, uid: t.uid, userId: ev.user_id })
-          out.push(`${GAME_INFO[t.game]?.label || t.game} UID ${t.uid}：归档 ${res.beforeTotal} → ${res.afterTotal} 条，已写回当前目录`)
-          if (res.invalidAliases?.length) {
-            out.push('警告：部分历史副本无法读取，已跳过；请保留原件并检查')
-          }
-        } catch (err) {
-          out.push(`${GAME_INFO[t.game]?.label || t.game} UID ${t.uid} 同步失败：${errorReply(err)}`)
-        }
-      }
-      await ev.reply(out.join("\n"))
-    },
-  })
-  try { await e.reply(lines.join("\n")) } catch (err) { clearPending(e); throw err }
   return true
 }
 

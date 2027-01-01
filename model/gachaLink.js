@@ -1,10 +1,11 @@
-import path from 'node:path'
 import { withKeyLock } from '../components/asyncLock.js'
 import {
-  resolveGachaOwner, localUidDir, readPoolDir, atomicWriteJson,
-  mergeImportedRecords, absorbLocalIntoArchive,
+  resolveGachaOwner, localUidDir, readPoolDir,
+  absorbLocalIntoArchive,
 } from './gachaArchive.js'
-import { isValidUidString, normalizeStoredRecord, validateRecordList } from './gachaFormats/common.js'
+import { isValidUidString } from './gachaFormats/common.js'
+import { createGachaUpdateLog, localHistoryNotice } from './gachaUpdate.js'
+import { createGachaRecordLog } from './gachaRecord.js'
 
 const warn = message => globalThis.Bot?.logger?.warn?.(`[抽卡归档] ${message}`)
 
@@ -46,7 +47,7 @@ export async function updateOwnerFromLink({ e, link, GachaLog, rootDir, yamlDir 
   const userId = owner.userId
   const delegated = String(e.user_id) !== userId
   const subject = delegated ? '号主' : ''
-  return withKeyLock(`gachaUpdate:${game}:${userId}`, async () => {
+  return withKeyLock(`gachaUpdate:${game}:${userId}`, () => withKeyLock(`user:${userId}`, async () => {
     const current = resolveGachaOwner(target)
     if (!current.ok || current.userId !== userId) return { receipt: ownerFailure(current.reason) }
     const assertOwner = () => {
@@ -67,7 +68,7 @@ export async function updateOwnerFromLink({ e, link, GachaLog, rootDir, yamlDir 
     }
     const params = new URLSearchParams(link.params)
     params.set('region', probe.region)
-    const ownerEvent = { ...e, user_id: userId, uid: probe.uid, isSr: game === 'sr', msg: params.toString() }
+    const ownerEvent = { ...e, user_id: userId, uid: probe.uid, game, isSr: game === 'sr', isAll: false, msg: params.toString() }
     // 不继承发送者的用户模型或 runtime，避免宿主借发送者身份选择角色。
     if (delegated) {
       delete ownerEvent.user
@@ -75,69 +76,45 @@ export async function updateOwnerFromLink({ e, link, GachaLog, rootDir, yamlDir 
       ownerEvent.reply = async () => {}
     }
     const fetched = new Map()
-    let attempted = 0, interrupted = false, data
-    class OwnerLog extends GachaLog {
-      constructor(event) {
-        super(event)
-        this.path = path.dirname(dir) + path.sep
-      }
-      async logApi(...args) {
-        const response = await super.logApi(...args)
-        const list = response?.data?.list
-        if (response?.retcode === 0 && Array.isArray(list) && list.some(row => String(row?.uid || '') !== probe.uid)) {
-          throw new Error('接口角色发生变化')
-        }
-        return response
-      }
-      async updateLog(...args) {
+    const coverageByPool = {}
+    let attempted = 0, interrupted = false, historyState
+    const UpdateLog = createGachaUpdateLog(GachaLog, {
+      target: { game, uid: probe.uid, userId, rootDir, yamlDir }, recoverHistory: !delegated, assertCurrent: assertOwner,
+      onAttempt: () => { attempted++ }, onFetched: (pool, coverage) => { fetched.set(pool, new Date().toISOString()); coverageByPool[pool] = coverage },
+      onPrepared: state => { historyState = state },
+    })
+    class OwnerLog extends UpdateLog {
+      // 等归档与覆盖摘要落盘后再读取统计，确保与下一次管理/查看使用同一份依据。
+      async getLogData() {}
+    }
+    const readView = async () => {
+      if (delegated) return undefined
+      try {
         assertOwner()
-        attempted++
-        const result = await super.updateLog(...args)
-        if (String(this.uid) === probe.uid && Number.isInteger(result?.num) && result.num >= 0) {
-          fetched.set(String(this.type), new Date().toISOString())
-        }
-        return result
-      }
-      readJson() {
-        const list = readLocal().pools[String(this.type)] || []
-        return { list, ids: new Map(list.map(row => [String(row.id), row.id])) }
-      }
-      writeJson(rows) {
+        const ViewLog = createGachaRecordLog(GachaLog, { target: { game, uid: probe.uid, userId, rootDir, yamlDir } })
+        const data = await new ViewLog({ ...ownerEvent }).getLogData()
         assertOwner()
-        const pool = String(this.type)
-        if (!/^\d+$/.test(pool) || pool === probe.uid) throw new Error('卡池编号错误')
-        const ctx = { game, uid: probe.uid, pool }
-        const incoming = rows.map(row => normalizeStoredRecord(row, ctx))
-        if (incoming.some(row => row.uid && String(row.uid) !== probe.uid)) throw new Error('写入角色不匹配')
-        validateRecordList(incoming, '链接记录')
-        // 网络等待期间可能发生手动同步，写入时重读并取并集，不能覆盖刚补回的历史。
-        const before = readLocal().pools[pool] || []
-        const merged = mergeImportedRecords(before, incoming)
-        validateRecordList(merged, '号主记录')
-        if (merged.length < before.length) throw new Error('合并后条数减少')
-        atomicWriteJson(path.join(dir, `${pool}.json`), merged)
-      }
-      async getLogData(...args) {
-        if (!delegated) return super.getLogData(...args)
-      }
+        return data
+      } catch { warn('链接更新统计读取失败'); return undefined }
     }
     try {
-      const result = await new OwnerLog(ownerEvent).logUrl()
-      if (!delegated) data = result
+      await new OwnerLog(ownerEvent).logUrl()
     } catch {
       interrupted = true
       warn('链接更新流程中断')
     }
-    if (!fetched.size) return { receipt: '未确认任何卡池更新成功，本次未归档。' }
+    const notice = delegated ? '' : localHistoryNotice(historyState)
+    const receipt = text => [notice, text].filter(Boolean).join('\n')
+    if (!fetched.size) return { receipt: receipt(`${interrupted ? '更新失败，' : ''}未确认任何卡池更新成功，本次未归档。`) }
     const status = `确认更新 ${fetched.size}/${attempted} 个卡池${interrupted ? '（流程中断）' : ''}`
     try {
       assertOwner()
-      const result = await absorbLocalIntoArchive({ ...target, userId, fetchedPools: Object.fromEntries(fetched) })
-      if (result.totalAfter == null) return { receipt: `${status}，本地暂无可归档记录，本次未归档。`, data }
+      const result = await absorbLocalIntoArchive({ ...target, userId, fetchedPools: Object.fromEntries(fetched), coverageByPool })
+      if (result.totalAfter == null) return { receipt: receipt(`${status}，本地暂无可归档记录，本次未归档。`), data: await readView() }
     } catch {
       warn('本地记录已更新，但归档失败')
-      return { receipt: `${status}，${subject}本地更新与归档未全部完成，请${subject}私聊盘点核对。归档失败。`, data }
+      return { receipt: receipt(`${status}，${subject}本地更新与归档未全部完成，请${subject}私聊盘点核对。归档失败。`), data: await readView() }
     }
-    return { receipt: `${status}\n${delegated ? '已代号主更新记录' : '记录已更新'}，归档成功。${delegated ? '代发者不保存副本。' : ''}`, data }
-  })
+    return { receipt: receipt(`${status}\n${delegated ? '已代号主更新记录' : '记录已更新'}，归档成功。${delegated ? '代发者不保存副本。' : ''}`), data: await readView() }
+  }))
 }

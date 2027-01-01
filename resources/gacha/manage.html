@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <title>抽卡记录管理</title>
+  <link rel="stylesheet" href="{{_res_path}}gacha/manage.css">
+</head>
+<body>
+  <main class="container">
+    <header class="heading">
+      <div class="title-row"><span class="section-label">抽卡记录管理</span><span class="page">{{pageLabel}}</span></div>
+      <h1>{{gameLabel}}</h1>
+      <div class="identity">UID {{uid}}</div>
+    </header>
+    <section class="report">
+      <div class="status {{if attention}}attention{{/if}}">{{status}}</div>
+      <div class="totals">
+        <div class="total"><span class="label">当前记录 · 全部卡池</span><strong class="{{if currentCount === '无法统计'}}unavailable{{/if}}">{{currentCount}}</strong>{{if currentCount !== '无法统计'}}<span class="unit">条</span>{{/if}}</div>
+        {{if archiveCount}}<div class="total"><span class="label">已归档 · 全部卡池</span><strong class="{{if archiveCount === '无法统计'}}unavailable{{/if}}">{{archiveCount}}</strong>{{if archiveCount !== '无法统计'}}<span class="unit">条</span>{{/if}}</div>{{/if}}
+      </div>
+      {{if recoverable && recoverable !== '0'}}<div class="recovery">可向本地补入 <b>{{recoverable}}</b> 条历史记录</div>{{/if}}
+      {{if unarchived}}<div class="pending">待归档 {{unarchived}} 条</div>{{/if}}
+      {{if notice}}<div class="notice">{{notice}}</div>{{/if}}
+      {{if pools.length}}
+      <table>
+        <thead><tr><th>卡池</th><th>当前</th><th>已归档</th></tr></thead>
+        <tbody>{{each pools pool}}<tr><td>{{pool.name}}</td><td>{{pool.currentCount}}</td><td>{{pool.archiveCount}}</td></tr>{{/each}}</tbody>
+      </table>
+      {{each pools pool}}{{if pool.gaps && pool.gaps.length}}
+      <div class="pool-gaps"><div class="gap-heading">{{pool.name}} · 未核实时段 {{pool.gaps.length}} 段</div>
+        <div class="gap-tiles">{{each pool.gaps gap}}<div class="gap-tile"><time>{{gap.from}}</time><span>~</span><time>{{gap.to}}</time><small>查询未覆盖</small></div>{{/each}}</div>
+      </div>
+      {{/if}}{{/each}}
+      {{/if}}
+      {{if range || lastUpdated}}<dl class="dates">
+        {{if range}}<div><dt>记录范围</dt><dd>{{range}}</dd></div>{{/if}}
+        {{if lastUpdated}}<div><dt>最近更新</dt><dd>{{lastUpdated}}</dd></div>{{/if}}
+      </dl>{{/if}}
+    </section>
+    <footer>仅统计已保存记录，不代表全部历史<span>逍遥插件</span></footer>
+  </main>
+</body>
+</html>

@@ -2,8 +2,10 @@
  * 抽卡记录 canonical 记录模型与格式无关的公共规则
  *
  * 所有导入格式先转成 canonical 记录，再进入 gachaArchive 的合并/校验。
- * 这里不读文件、不依赖框架全局，方便单测直接 import。
+ * 不依赖框架全局；物品目录仅在实际归一时按需读取，import 阶段无 IO。
  */
+
+import { knownItemType } from './items.js'
 
 export const GAMES = ["gs", "sr"]
 
@@ -130,6 +132,13 @@ function resolvePool(record, ctx) {
   return { pool, ugc: false }
 }
 
+function normalizeItemType(record, { game, pool, resolveItemType } = {}) {
+  const supported = game === 'gs' ? GS_STANDARD_POOLS : game === 'sr' ? SR_POOLS : null
+  if (!supported?.has(String(pool)) || !['', '角色', '武器', '光锥'].includes(record.item_type)) return record.item_type
+  const type = (resolveItemType || knownItemType)(record, game)
+  return (game === 'gs' ? ['角色', '武器'] : ['角色', '光锥']).includes(type) ? type : record.item_type
+}
+
 /**
  * 把某个格式解析出来的原始记录数组归一成 canonical，并按池分桶
  * @returns {{ recordsByPool: Object<string, object[]>, warnings: string[] }}
@@ -192,6 +201,7 @@ export function normalizeRecordsIntoPools(rawList, ctx = {}) {
     out.item_id = itemId
     out.lang = String(original.lang || ctx.lang || "zh-cn")
     out.uid = rowUid || String(ctx.uid || '').trim()
+    out.item_type = normalizeItemType(out, { ...ctx, game, pool })
     if (ugc || original.item_name !== undefined) out.item_name = String(original.item_name ?? name)
     if (game === "gs" && !ugc) {
       out.uigf_gacha_type = pool
@@ -323,6 +333,7 @@ export function normalizeStoredRecord(record, ctx = {}) {
   out.gacha_type = String(record.gacha_type ?? pool)
   out.item_id = String(record.item_id ?? "")
   out.lang = String(record.lang || "zh-cn")
+  out.item_type = normalizeItemType(out, { ...ctx, game, pool })
   if (game === "gs" && !GS_UGC_POOLS.has(pool)) {
     out.uigf_gacha_type = String(record.uigf_gacha_type || pool)
   } else if (record.uigf_gacha_type !== undefined) {

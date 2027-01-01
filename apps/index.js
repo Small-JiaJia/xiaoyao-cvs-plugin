@@ -9,6 +9,7 @@ import { rule as signRule, sign, bbsSign, cloudSign, seach, cookiesDocHelp, sign
 import { rule as topupLoginRule, qrCodeLogin, UserPassMsg } from "./mhyTopUpLogin.js"
 import { rule as redeemRule, redeemCodeCmd, redeemAutoTask } from "./redeem.js"
 import { pushMessage } from "../model/push.js"
+import { rule as gachaRecordsRule, gachaRecords } from './gachaRecords.js'
 import {
   rule as gachaArchiveRule,
   gachaArchiveManage,
@@ -51,7 +52,8 @@ export {
   Note,
   gachaArchiveManage,
   gachaArchiveContext,
-  gachaArchiveConfirm
+  gachaArchiveConfirm,
+  gachaRecords
 }
 
 const _path = process.cwd()
@@ -86,6 +88,7 @@ let rule = {
   ...adminRule,
   ...topupLoginRule,
   ...redeemRule,
+  ...gachaRecordsRule,
   ...gachaArchiveRule
 }
 
