@@ -164,11 +164,11 @@ async function gcPaylogInner(e) {
 	return true
 }
 // 宿主 logUrl() 的返回值是统计结果，并不能证明有卡池更新成功。
-async function updateAndArchive(e, GachaLog) {
-	return withKeyLock(`user:${e.user_id}`, () => runUpdateAndArchive(e, GachaLog))
+async function updateAndArchive(e, GachaLog, onPrepared) {
+	return withKeyLock(`user:${e.user_id}`, () => runUpdateAndArchive(e, GachaLog, onPrepared))
 }
 
-async function runUpdateAndArchive(e, GachaLog) {
+async function runUpdateAndArchive(e, GachaLog, onPrepared) {
 	const fetched = new Map()
 	const coverageByPool = {}
 	const target = { game: e.isSr ? 'sr' : 'gs', uid: String(e.uid), userId: e.user_id }
@@ -180,7 +180,7 @@ async function runUpdateAndArchive(e, GachaLog) {
 		target, recoverHistory: true, verifiedAuthkey: true,
 		assertCurrent,
 		onAttempt: () => { attempted++ }, onFetched: (pool, coverage) => { fetched.set(pool, new Date().toISOString()); coverageByPool[pool] = coverage },
-		onPrepared: state => { historyState = state },
+		onPrepared: async state => { historyState = state; await onPrepared?.(state) },
 	})
 	try {
 		await new TrackedLog(e).logUrl()
@@ -335,14 +335,15 @@ async function gclogInner(e) {
 	let sendMsg = [];
 	try {
 		e.msg = url
-		await e.reply("抽卡记录获取中请稍等...")
+		await e.reply(!isGet && isV3 ? '正在检查并补齐本地抽卡历史...' : '抽卡记录获取中请稍等...')
 		e._reply = previousReply
 		e.reply = (msg) => { sendMsg.push(msg) }
 		if (isGet) {
 			sendMsg.push(`uid:${e.uid}`, e.msg)
 		} else if (isV3) {
 			const { GachaLog } = await loadGachaHost()
-			const receipt = await updateAndArchive(e, GachaLog)
+			const receipt = await updateAndArchive(e, GachaLog, state => previousReply.call(e,
+				`${localHistoryNotice(state, { includeEmpty: true })}\n抽卡记录获取中请稍等...`))
 			sendMsg.push(receipt)
 		} else {
 			const { bing } = await import(`file://${_path}/lib/app/gachaLog.js`)

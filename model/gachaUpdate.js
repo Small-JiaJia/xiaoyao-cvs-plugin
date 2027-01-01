@@ -67,7 +67,7 @@ export function createGachaUpdateLog(Host, { target, recoverHistory, assertCurre
       if (!this.historyState) {
         this.historyState = recoverHistory ? await prepareGachaUpdate(target) : { ok: true, added: 0, skippedSources: 0 }
         if (!this.historyState.ok) throw new Error('账号授权未确认')
-        onPrepared?.(this.historyState)
+        await onPrepared?.(this.historyState)
       }
       onAttempt?.()
       const previousFullLog = this.fetchFullLog
@@ -122,7 +122,8 @@ export function createGachaUpdateLog(Host, { target, recoverHistory, assertCurre
   }
 }
 
-export function localHistoryNotice(state) {
-  return [state?.added > 0 ? `已向本地补入 ${state.added} 条历史记录。` : '',
+export function localHistoryNotice(state, { includeEmpty = false } = {}) {
+  return [state?.added > 0 ? `已向本地补入 ${state.added} 条历史记录。`
+    : includeEmpty && state?.added === 0 ? '本地历史记录已核对，本次没有新增记录。' : '',
     state?.skippedSources > 0 ? '部分历史文件无法读取，已跳过；请保留原文件并检查。' : ''].filter(Boolean).join('\n')
 }
