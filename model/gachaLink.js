@@ -1,6 +1,6 @@
 import { withKeyLock } from '../components/asyncLock.js'
 import {
-  resolveGachaOwner, localUidDir, readPoolDir,
+  authorizeUserUid, localUidDir, readPoolDir,
   absorbLocalIntoArchive,
 } from './gachaArchive.js'
 import { isValidUidString } from './gachaFormats/common.js'
@@ -9,11 +9,7 @@ import { createGachaRecordLog } from './gachaRecord.js'
 
 const warn = message => globalThis.Bot?.logger?.warn?.(`[抽卡归档] ${message}`)
 
-function ownerFailure(reason) {
-  return reason === 'owner_ambiguous'
-    ? '该角色存在多个已验证身份，无法唯一确定号主，本次未保存。请由号主使用自己的更新命令。'
-    : '未找到该角色唯一的已授权身份，本次未保存。请号主先扫码绑定账号。'
-}
+const authorizationFailure = () => ({ receipt: '不支持代发抽卡链接，当前身份未获该角色授权，本次未保存、未归档。请由本人扫码绑定后更新。' })
 
 async function probeLink(GachaLog, link) {
   // 不调用 checkUrl/logUrl：宿主这两个方法会缓存身份或写本地记录。
@@ -33,7 +29,7 @@ async function probeLink(GachaLog, link) {
   return null
 }
 
-/** 链接仅提供拉取会话；目标由当前归属确定，代发者不获得副本或历史查询权。 */
+/** 所有游戏的链接均只允许更新发送者已授权的角色，不选择其他身份代发。 */
 export async function updateOwnerFromLink({ e, link, GachaLog, rootDir, yamlDir } = {}) {
   const game = link.game
   let probe
@@ -41,18 +37,14 @@ export async function updateOwnerFromLink({ e, link, GachaLog, rootDir, yamlDir 
     warn('链接角色确认失败')
   }
   if (!probe) return { receipt: '链接失效、无可确认的角色记录或查询失败，本次未保存、未归档。' }
-  const target = { game, uid: probe.uid, rootDir, yamlDir, preferredUserId: String(e.user_id) }
-  const owner = resolveGachaOwner(target)
-  if (!owner.ok) return { receipt: ownerFailure(owner.reason) }
-  const userId = owner.userId
-  const delegated = String(e.user_id) !== userId
-  const subject = delegated ? '号主' : ''
+  const userId = String(e.user_id || '')
+  const target = { game, uid: probe.uid, rootDir, yamlDir, userId }
+  const authorized = () => authorizeUserUid(target).ok
+  if (!authorized()) return authorizationFailure()
   return withKeyLock(`gachaUpdate:${game}:${userId}`, () => withKeyLock(`user:${userId}`, async () => {
-    const current = resolveGachaOwner(target)
-    if (!current.ok || current.userId !== userId) return { receipt: ownerFailure(current.reason) }
+    if (!authorized()) return authorizationFailure()
     const assertOwner = () => {
-      const resolved = resolveGachaOwner(target)
-      if (!resolved.ok || resolved.userId !== userId) throw new Error('归属发生变化')
+      if (!authorized()) throw new Error('账号授权已变化')
     }
     const dir = localUidDir(game, userId, probe.uid, { rootDir })
     const readLocal = () => {
@@ -64,22 +56,16 @@ export async function updateOwnerFromLink({ e, link, GachaLog, rootDir, yamlDir 
     }
     try { readLocal() } catch {
       warn('本地旧记录无法读取，停止链接更新')
-      return { receipt: `${subject}本地记录异常，更新失败；未覆盖旧文件，本次未归档。` }
+      return { receipt: '本地记录异常，更新失败；未覆盖旧文件，本次未归档。' }
     }
     const params = new URLSearchParams(link.params)
     params.set('region', probe.region)
     const ownerEvent = { ...e, user_id: userId, uid: probe.uid, game, isSr: game === 'sr', isAll: false, msg: params.toString() }
-    // 不继承发送者的用户模型或 runtime，避免宿主借发送者身份选择角色。
-    if (delegated) {
-      delete ownerEvent.user
-      delete ownerEvent.runtime
-      ownerEvent.reply = async () => {}
-    }
     const fetched = new Map()
     const coverageByPool = {}
     let attempted = 0, interrupted = false, historyState
     const UpdateLog = createGachaUpdateLog(GachaLog, {
-      target: { game, uid: probe.uid, userId, rootDir, yamlDir }, recoverHistory: !delegated, assertCurrent: assertOwner,
+      target, recoverHistory: true, assertCurrent: assertOwner,
       onAttempt: () => { attempted++ }, onFetched: (pool, coverage) => { fetched.set(pool, new Date().toISOString()); coverageByPool[pool] = coverage },
       onPrepared: state => { historyState = state },
     })
@@ -88,7 +74,6 @@ export async function updateOwnerFromLink({ e, link, GachaLog, rootDir, yamlDir 
       async getLogData() {}
     }
     const readView = async () => {
-      if (delegated) return undefined
       try {
         assertOwner()
         const ViewLog = createGachaRecordLog(GachaLog, { target: { game, uid: probe.uid, userId, rootDir, yamlDir } })
@@ -103,18 +88,18 @@ export async function updateOwnerFromLink({ e, link, GachaLog, rootDir, yamlDir 
       interrupted = true
       warn('链接更新流程中断')
     }
-    const notice = delegated ? '' : localHistoryNotice(historyState)
+    const notice = localHistoryNotice(historyState)
     const receipt = text => [notice, text].filter(Boolean).join('\n')
     if (!fetched.size) return { receipt: receipt(`${interrupted ? '更新失败，' : ''}未确认任何卡池更新成功，本次未归档。`) }
     const status = `确认更新 ${fetched.size}/${attempted} 个卡池${interrupted ? '（流程中断）' : ''}`
     try {
       assertOwner()
-      const result = await absorbLocalIntoArchive({ ...target, userId, fetchedPools: Object.fromEntries(fetched), coverageByPool })
+      const result = await absorbLocalIntoArchive({ ...target, fetchedPools: Object.fromEntries(fetched), coverageByPool })
       if (result.totalAfter == null) return { receipt: receipt(`${status}，本地暂无可归档记录，本次未归档。`), data: await readView() }
     } catch {
       warn('本地记录已更新，但归档失败')
-      return { receipt: receipt(`${status}，${subject}本地更新与归档未全部完成，请${subject}私聊盘点核对。归档失败。`), data: await readView() }
+      return { receipt: receipt(`${status}，本地更新与归档未全部完成，请私聊盘点核对。归档失败。`), data: await readView() }
     }
-    return { receipt: receipt(`${status}\n${delegated ? '已代号主更新记录' : '记录已更新'}，归档成功。${delegated ? '代发者不保存副本。' : ''}`), data: await readView() }
+    return { receipt: receipt(`${status}\n记录已更新，归档成功。`), data: await readView() }
   }))
 }

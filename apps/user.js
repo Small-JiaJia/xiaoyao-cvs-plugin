@@ -32,7 +32,7 @@ export const rule = {
 		describe: "更新抽卡记录"
 	},
 	gachaLink: {
-		reg: "^https?://(?:public-operation-hk(?:4e|rpg)(?:-sg)?\\.(?:mihoyo|hoyoverse)\\.com/|(?:webstatic(?:-sea)?|act)\\.(?:mihoyo|hoyoverse)\\.com/(?:sr/)?event/)(?!user-game-search/)[^\\s]+[?&]authkey=[^\\s]+$",
+		reg: "^(?:\\[[^\\]\\r\\n]*\\]\\()?https?://(?:public-operation-hk(?:4e|rpg)(?:-sg)?\\.(?:mihoyo|hoyoverse)\\.com/|(?:webstatic(?:-sea)?|act)\\.(?:mihoyo|hoyoverse)\\.com/(?:(?:sr|hkrpg)/)?event/)(?!user-game-search/)[^\\s]*[?&]authkey=[^\\s]*$",
 		describe: "抽卡链接更新与归档"
 	},
 	gcPaylog: { //避免指令冲突
@@ -206,24 +206,35 @@ async function runUpdateAndArchive(e, GachaLog) {
 	return receipt(`【归档结果】${status}\n归档成功：${result.totalBefore} → ${result.totalAfter} 条，新增 ${added} 条${result.conflicts ? `；${result.conflicts} 条记录内容需核对` : ''}`)
 }
 
-function parseGachaLink(message) {
-	const text = String(message || '').trim()
+function identifyGachaLink(message) {
+	let text = String(message || '').trim()
+	const markdown = /^\[[^\]\r\n]*\]\((https?:\/\/\S+)\)$/.exec(text)
+	if (markdown) text = markdown[1].replace(/\\([\\[\]()*_&])/g, '$1')
 	if (!/^https?:\/\/\S+$/.test(text)) return null
 	let url
 	try { url = new URL(text) } catch { return null }
-	if (url.username || url.password || url.port) return null
 	const params = url.searchParams
-	if (params.getAll('authkey').length !== 1 || !params.get('authkey')?.trim() || params.get('auth_appid') === 'csc') return null
+	if (!params.has('authkey') || params.get('auth_appid') === 'csc') return null
 	let game = ''
 	if (/^public-operation-hk4e(?:-sg)?\.(?:mihoyo|hoyoverse)\.com$/.test(url.hostname) && url.pathname === '/gacha_info/api/getGachaLog') {
 		game = 'gs'
 	} else if (/^public-operation-hkrpg(?:-sg)?\.(?:mihoyo|hoyoverse)\.com$/.test(url.hostname) && /^\/common\/gacha_record\/api\/get(?:Ld)?GachaLog$/.test(url.pathname)) {
 		game = 'sr'
-	} else if (/^(?:webstatic(?:-sea)?|act)\.(?:mihoyo|hoyoverse)\.com$/.test(url.hostname) && /^\/(?:sr\/)?event\/[^/]+\/index\.html$/.test(url.pathname)) {
-		if (/^\/sr\/event\//.test(url.pathname)) game = 'sr'
+	} else if (/^(?:webstatic(?:-sea)?|act)\.(?:mihoyo|hoyoverse)\.com$/.test(url.hostname) && /^\/(?:(?:sr|hkrpg)\/)?event\/[^/]+\/index\.html$/.test(url.pathname)) {
+		if (/^\/(?:sr|hkrpg)\/event\//.test(url.pathname)) game = 'sr'
 		else if (/gacha/i.test(url.pathname)) game = 'gs'
 	}
 	if (!game) return null
+	return { game, url }
+}
+
+function parseGachaLink(message) {
+	const source = identifyGachaLink(message)
+	if (!source) return null
+	const { game, url } = source
+	if (url.username || url.password || url.port) return null
+	const params = url.searchParams
+	if (params.getAll('authkey').length !== 1 || !params.get('authkey')?.trim()) return null
 	const biz = params.get('game_biz')
 	const region = params.get('region')
 	if (biz && !(game === 'sr' ? /^hkrpg_(?:cn|global)$/ : /^hk4e_(?:cn|global)$/).test(biz)) return null
@@ -238,11 +249,16 @@ async function loadGachaHost() {
 }
 
 export async function gachaLink(e, { render } = {}) {
+	if (!isV3 || !identifyGachaLink(e.msg)) return false
 	const link = parseGachaLink(e.msg)
-	if (!link || !isV3) return false
 	const previousLogFnc = e.logFnc
 	e.logFnc = '[抽卡记录][链接更新]'
 	try {
+		// 官方抽卡链接的参数校验失败也要消费消息，不能回落到宿主按发送者保存。
+		if (!link) {
+			await e.reply('抽卡链接参数不完整或不匹配，本次未保存、未归档。请重新复制完整链接后发送。')
+			return true
+		}
 		const { GachaLog, gcLog } = await loadGachaHost()
 		const { receipt, data } = await updateOwnerFromLink({ e, link, GachaLog })
 		await e.reply(receipt)

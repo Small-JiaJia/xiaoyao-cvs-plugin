@@ -827,26 +827,6 @@ export function authorizeUserUid({ userId, uid, game = "", rootDir, yamlDir } = 
   return { ok: true, entry, binding, fingerprint: fp }
 }
 
-/** 链接代更新只选择唯一的当前强验证身份，不按抽卡目录或历史绑定猜号主。 */
-export function resolveGachaOwner({ uid, game, rootDir, yamlDir, preferredUserId } = {}) {
-  const g = assertGame(game)
-  const U = assertUid(uid)
-  const candidates = new Set()
-  const trust = loadTrust({ rootDir })
-  for (const binding of Object.values(trust.bindings || {})) {
-    if (!binding || !['live', 'gacha'].includes(binding.method) || binding.lastResult !== 'ok') continue
-    const userId = String(binding.user_id || '').trim()
-    if (!userId || /[\\/]|\.\./.test(userId)) continue
-    const uids = binding.uids?.[g.key]
-    if (!Array.isArray(uids) || !uids.map(String).includes(U)) continue
-    if (authorizeUserUid({ userId, uid: U, game: g.key, rootDir, yamlDir }).ok) candidates.add(userId)
-  }
-  if (preferredUserId && candidates.has(String(preferredUserId))) return { ok: true, userId: String(preferredUserId) }
-  if (!candidates.size) return { ok: false, reason: 'owner_not_found' }
-  if (candidates.size !== 1) return { ok: false, reason: 'owner_ambiguous' }
-  return { ok: true, userId: [...candidates][0] }
-}
-
 /**
  * 供 waste-plugin 等外部插件可选调用的兼容 helper：
  * 有授权时把 archive 并集并入该 user_id 的当前目录；无授权返回 ok:false 不改文件。
