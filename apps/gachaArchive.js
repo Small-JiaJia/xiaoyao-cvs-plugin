@@ -1,10 +1,5 @@
 /**
- * 抽卡归档命令：
- * - #抽卡归档盘点（只读）
- * - #抽卡归档导入（私聊；QQBot 仅主人）
- * - #抽卡归档导出（私聊；QQBot 仅主人）
- * - #同步抽卡备份（每次确认风险说明）
- * - #验证抽卡归属（首次绑定/历史身份补验）
+ * 抽卡记录管理：只读首页、同步历史、导入文件、导出文件。
  */
 
 import fs from "node:fs"
@@ -13,6 +8,7 @@ import path from "node:path"
 import gsCfg from "../model/gsCfg.js"
 import miHoYoApi from "../model/mys/mihoyoApi.js"
 import mysTool from "../model/mys/mysTool.js"
+import { withKeyLock } from "../components/asyncLock.js"
 import {
   GAME_INFO,
   absorbLocalIntoArchive,
@@ -25,38 +21,27 @@ import {
   noteGachaSuccess,
   credentialFingerprint,
   listBoundEntries,
-  inferGameForEntry,
 } from "../model/gachaArchive.js"
 import { parseImportFile, SUPPORTED_FORMATS } from "../model/gachaFormats/parsers.js"
 
 const CONFIRM_TTL = 5 * 60 * 1000
 const pending = new Map()
+const sessions = new Map()
 
 export const rule = {
-  gachaArchiveAudit: {
-    reg: "^#*抽卡归档(?:盘点|状态)(?:\\s+.*)?$",
-    describe: "只读盘点抽卡归档差异",
+  gachaArchiveManage: {
+    reg: "^#*抽卡记录管理(?:\\s+.*)?$",
+    describe: "抽卡记录管理",
   },
-  gachaArchiveImport: {
-    reg: "^#*抽卡归档导入(?:\\s+.*)?$",
-    describe: "导入抽卡记录到归档",
-  },
-  gachaArchiveExport: {
-    reg: "^#*抽卡归档导出(?:\\s+.*)?$",
-    describe: "导出抽卡归档文件",
-  },
-  gachaArchiveSync: {
-    reg: "^#*同步抽卡备份(?:\\s+.*)?$",
-    describe: "把抽卡归档并集同步回当前身份目录",
-  },
-  gachaArchiveVerify: {
-    reg: "^#*验证抽卡归属(?:\\s+.*)?$",
-    describe: "验证当前身份对绑定 UID 的归属",
-  },
-  // 必须放在最后：只有存在待确认操作时才消费“确认/取消”，否则 return false 交回其它插件
+  // 交互规则放入口之后；没有当前上下文时交回其它插件。
   gachaArchiveConfirm: {
     reg: "^\\s*(确认|确定|取消)\\s*$",
     describe: "抽卡归档操作确认",
+  },
+  gachaArchiveContext: {
+    reg: "^(?:\\s*\\d{1,3}\\s*|\\[文件\\].*|https?://\\S+|[^#＃\\r\\n]+\\.(?:json|csv|xlsx))$",
+    file: true,
+    describe: "抽卡记录管理菜单与文件接收",
   },
 }
 
@@ -110,23 +95,29 @@ async function isMaster(e) {
 }
 
 async function checkPrivileged(e) {
+  if (!e.isPrivate || e.isGroup) {
+    await e.reply("请私聊发送")
+    return false
+  }
   if (isQQBotEvent(e)) {
     if (await isMaster(e)) return true
     await e.reply("该抽卡归档指令仅限主人使用")
-    return false
-  }
-  if (!e.isPrivate) {
-    await e.reply("请私聊发送")
     return false
   }
   return true
 }
 
 function pendingKey(e) {
-  return `${e.user_id}|${e.group_id || e.channel_id || ""}`
+  return JSON.stringify([String(e.self_id || e.bot?.uin || globalThis.Bot?.uin || ''), String(e.user_id),
+    e.isPrivate ? 'private' : 'group', String(e.group_id || ''), String(e.guild_id || ''), String(e.channel_id || '')])
+}
+
+function hasFile(e) {
+  return Boolean(e.file || (Array.isArray(e.message) && e.message.some(m => m?.type === 'file')))
 }
 
 function setPending(e, data) {
+  for (const [key, item] of pending) if (item.expiresAt <= Date.now()) pending.delete(key)
   pending.set(pendingKey(e), { ...data, expiresAt: Date.now() + CONFIRM_TTL })
 }
 
@@ -134,7 +125,7 @@ function getPending(e) {
   const key = pendingKey(e)
   const p = pending.get(key)
   if (!p) return null
-  if (p.expiresAt < Date.now()) {
+  if (p.expiresAt <= Date.now()) {
     pending.delete(key)
     return null
   }
@@ -145,8 +136,8 @@ function clearPending(e) {
   pending.delete(pendingKey(e))
 }
 
-function errorReply(err) {
-  return String(err?.message || err || "未知错误")
+function errorReply() {
+  return '请检查文件是否可读；账号授权异常时请重新扫码绑定后重试'
 }
 
 function listAuthorizedTargets(userId, { game = "", uid = "" } = {}) {
@@ -155,26 +146,62 @@ function listAuthorizedTargets(userId, { game = "", uid = "" } = {}) {
   const rejected = []
   for (const item of entries) {
     if (uid && String(item.uid) !== String(uid)) continue
-    const entryGame = game || inferGameForEntry(item.uid, item.entry, { userId })
-    if (!entryGame || !GAME_INFO[entryGame]) {
-      rejected.push({ uid: item.uid, game: entryGame, reason: "无法判断游戏，请注明原神/星铁" })
-      continue
+    const games = game ? [game] : Object.keys(GAME_INFO)
+    const before = authorized.length
+    let rejection
+    for (const entryGame of games) {
+      if (!entryGame || !GAME_INFO[entryGame]) {
+        rejection = { uid: item.uid, game: entryGame, reason: "无法判断游戏，请注明原神/星铁" }
+        continue
+      }
+      const auth = authorizeUserUid({ userId, uid: item.uid, game: entryGame })
+      if (!auth.ok) {
+        rejection = { uid: item.uid, game: entryGame, reason: auth.reason }
+        continue
+      }
+      authorized.push({ uid: item.uid, game: entryGame, entry: item.entry, auth })
     }
-    const auth = authorizeUserUid({ userId, uid: item.uid, game: entryGame })
-    if (!auth.ok) {
-      rejected.push({ uid: item.uid, game: entryGame, reason: auth.reason })
-      continue
-    }
-    authorized.push({ uid: item.uid, game: entryGame, entry: item.entry, auth })
+    if (authorized.length === before && rejection) rejected.push(rejection)
   }
   return { authorized, rejected }
+}
+
+async function ensureAuthorizedTargets(userId, { game = '', uid = '' } = {}) {
+  return withKeyLock(`user:${userId}`, async () => {
+    const cache = new Map()
+    const failures = new Map()
+    const entries = listBoundEntries(userId).filter(item => !uid || String(item.uid) === uid)
+    for (const item of entries) {
+      // 已有任何游戏授权时不探测其他游戏，避免日常操作重复请求。
+      const games = game ? [game] : Object.keys(GAME_INFO)
+      if (games.some(g => authorizeUserUid({ userId, uid: item.uid, game: g }).ok)) continue
+      for (const g of games) {
+        const result = await verifyLiveEntry(userId, item.uid, g, item.entry, cache)
+        if (!result.ok) { failures.set(String(item.uid), result.msg); continue }
+        const current = listBoundEntries(userId).find(t => String(t.uid) === String(item.uid))
+        if (!current || String(current.entry.stuid) !== String(item.entry.stuid) || credentialFingerprint(current.entry) !== credentialFingerprint(item.entry)) {
+          failures.set(String(item.uid), '绑定已变化，请重新打开管理菜单')
+          break
+        }
+        try {
+          await upsertTrust({ userId, ltuid: String(current.entry.stuid), uidsByGame: { [g]: [String(item.uid)] },
+            credentialFp: credentialFingerprint(current.entry), method: 'live', lastResult: 'ok' })
+        } catch {
+          failures.set(String(item.uid), '账号授权保存失败，请稍后重试')
+        }
+      }
+    }
+    const targets = listAuthorizedTargets(userId, { game, uid })
+    for (const item of targets.rejected) if (failures.has(String(item.uid))) item.reason = failures.get(String(item.uid))
+    return targets
+  })
 }
 
 function authReasonText(reason) {
   switch (reason) {
     case "not_bound": return "当前身份没有该 UID 的 yaml stoken，请重新绑定"
-    case "unverified": return "尚未验证归属/凭据指纹已变化，请先发送 #验证抽卡归属"
-    case "uid_not_in_trust": return "信任记录里没有该 UID，请重新验证归属"
+    case "unverified": return "账号授权尚未确认或凭据已变化，请重新扫码绑定后重试"
+    case "uid_not_in_trust": return "账号授权未包含该角色，请重新扫码绑定后重试"
     case "invalid_uid": return "UID 无效"
     default: return String(reason || "无权限")
   }
@@ -216,7 +243,7 @@ function healthLines(rep) {
   if (latest) lines.push(`可读记录：${earliest} 至 ${latest}`)
   const method = rep.method === 'live' ? '绑定或验证' : rep.method === 'gacha' ? '抽卡更新' : '历史'
   lines.push(`归档摘要更新：${displayTime(rep.updatedAt)}`)
-  lines.push(`信任写入：${displayTime(rep.verifiedAt)}（${method}）`)
+  lines.push(`账号授权：${displayTime(rep.verifiedAt)}（${method}）`)
   if (pools.length) lines.push('各池：当前 / 归档 / 并集 · 最近成功拉取')
   for (const [pool, p] of pools.slice(0, 15)) {
     lines.push(`池 ${pool}：${p.currentCount} / ${p.archiveCount} / ${p.unionCount} · ${displayTime(rep.lastFetchByPool[pool])}`)
@@ -233,7 +260,7 @@ function healthLines(rep) {
 /** 只读盘点 */
 export async function gachaArchiveAudit(e) {
   if (!(await checkPrivileged(e))) return true
-  const { game, uid } = parseTokens(cmdArgs(e, '').replace(/^抽卡归档(?:盘点|状态)/, ''))
+  const { game, uid } = parseTokens(cmdArgs(e, '抽卡记录管理'))
   let reports
   try {
     reports = auditForUser(e.user_id, { games: game ? [game] : ["gs", "sr"], uidFilter: uid, gameFilter: game })
@@ -258,6 +285,84 @@ export async function gachaArchiveAudit(e) {
   return true
 }
 
+function setSession(e, data) {
+  for (const [key, item] of sessions) if (item.expiresAt <= Date.now()) sessions.delete(key)
+  sessions.set(pendingKey(e), { ...data, expiresAt: Date.now() + CONFIRM_TTL })
+}
+
+function getSession(e) {
+  const session = sessions.get(pendingKey(e))
+  if (session?.expiresAt > Date.now()) return session
+  sessions.delete(pendingKey(e))
+  return null
+}
+
+const MENU = '【抽卡记录管理】\n1. 同步历史\n2. 导入文件\n3. 导出文件\n回复序号选择，回复「取消」退出（5 分钟内有效）'
+
+export async function gachaArchiveManage(e) {
+  return withKeyLock(`gachaManage:${pendingKey(e)}`, () => manage(e))
+}
+
+async function manage(e) {
+  if (!(await checkPrivileged(e))) return true
+  clearPending(e)
+  sessions.delete(pendingKey(e))
+  const args = cmdArgs(e, '抽卡记录管理')
+  const match = /^(同步历史|导入文件|导出文件)(?:\s+([\s\S]*))?$/.exec(args)
+  const filters = match ? match[2] || '' : args
+  if (match) return runAction(e, match[1], filters)
+  if (args && !parseTokens(args).game && !parseTokens(args).uid) {
+    await e.reply('未识别的管理操作，请发送 #抽卡记录管理')
+    return true
+  }
+  await gachaArchiveAudit(e)
+  setSession(e, { mode: 'menu', filters })
+  try { await e.reply(MENU) } catch (err) { sessions.delete(pendingKey(e)); throw err }
+  return true
+}
+
+async function runAction(e, action, args = '') {
+  clearPending(e)
+  sessions.delete(pendingKey(e))
+  const ev = { ...e, msg: args }
+  if (action === '同步历史') return gachaArchiveSync(ev)
+  if (action === '导出文件') return gachaArchiveExport(ev)
+  if (hasFile(e) || /https?:\/\//i.test(args)) return gachaArchiveImport(ev)
+  setSession(e, { mode: 'import', filters: args })
+  try { await e.reply('请发送抽卡记录文件或文件直链，回复「取消」放弃（5 分钟内有效）') }
+  catch (err) { sessions.delete(pendingKey(e)); throw err }
+  return true
+}
+
+export async function gachaArchiveContext(e) {
+  return withKeyLock(`gachaManage:${pendingKey(e)}`, () => consumeContext(e))
+}
+
+async function consumeContext(e) {
+  const session = getSession(e)
+  if (!session) return false
+  const text = String(e.msg || '').trim()
+  if (session.mode === 'menu') {
+    const action = { 1: '同步历史', 2: '导入文件', 3: '导出文件' }[text]
+    if (!action) return false
+    if (!(await checkPrivileged(e))) return true
+    return runAction(e, action, session.filters)
+  }
+  if (session.mode === 'export') {
+    if (!/^\d{1,3}$/.test(text)) return false
+    const target = session.targets[Number(text) - 1]
+    if (!target) { await e.reply('请选择列表中的角色序号'); return true }
+    sessions.delete(pendingKey(e))
+    return sendExport(e, { ...target, format: session.format })
+  }
+  if (session.mode === 'import') {
+    if (!hasFile(e) && !/^https?:\/\/\S+$/i.test(text)) return false
+    sessions.delete(pendingKey(e))
+    return gachaArchiveImport({ ...e, msg: `${session.filters} ${text}` })
+  }
+  return false
+}
+
 async function fetchImportBuffer(e) {
   let name = ""
   let url = ""
@@ -279,7 +384,7 @@ async function fetchImportBuffer(e) {
     const m = /https?:\/\/\S+/i.exec(String(e.msg || ""))
     if (m) url = m[0].replace(/[)>】」』"'，。！？；]+$/, "")
   }
-  if (!url) throw new Error("没找到文件或直链。请在同一条消息里附带文件/直链，格式：抽卡归档导入 原神 链接")
+  if (!url) throw new Error("没找到文件或直链")
   if (!name) {
     try {
       name = decodeURIComponent(path.basename(new URL(url).pathname))
@@ -292,12 +397,7 @@ async function fetchImportBuffer(e) {
 }
 
 function autoGameHintForUser(userId) {
-  const entries = listBoundEntries(userId)
-  const games = new Set()
-  for (const item of entries) {
-    const game = inferGameForEntry(item.uid, item.entry, { userId })
-    if (game === "gs" || game === "sr") games.add(game)
-  }
+  const games = new Set(listAuthorizedTargets(userId).authorized.map(t => t.game))
   return games.size === 1 ? [...games][0] : ""
 }
 
@@ -305,14 +405,17 @@ function autoGameHintForUser(userId) {
 export async function gachaArchiveImport(e) {
   if (!(await checkPrivileged(e))) return true
   clearPending(e)
-  const args = cmdArgs(e, "抽卡归档导入")
+  const args = String(e.msg || '')
   const { game, uid } = parseTokens(args)
   try {
     const { buffer, name } = await fetchImportBuffer(e)
     const parsed = parseImportFile(buffer, name, {
       gameHint: game || autoGameHintForUser(e.user_id),
     })
-    const { authorized, rejected } = listAuthorizedTargets(e.user_id, { game, uid })
+    const sectionUids = new Set(parsed.sections.map(s => s.uid).filter(Boolean).map(String))
+    const { authorized, rejected } = await ensureAuthorizedTargets(e.user_id, {
+      game, uid: uid || (sectionUids.size === 1 ? [...sectionUids][0] : ''),
+    })
     const authMap = new Map(authorized.map((t) => [`${t.game}:${t.uid}`, t]))
     const targets = new Map()
     const skipped = []
@@ -325,7 +428,7 @@ export async function gachaArchiveImport(e) {
         continue
       }
       if (targetUid && !authMap.has(`${targetGame}:${targetUid}`)) {
-        skipped.push(`UID ${targetUid}（${GAME_INFO[targetGame]?.label || targetGame}）：当前身份未绑定/未验证`)
+        skipped.push(`UID ${targetUid}（${GAME_INFO[targetGame]?.label || targetGame}）：当前身份未获该角色授权`)
         continue
       }
       let target = targetUid ? authMap.get(`${targetGame}:${targetUid}`) : null
@@ -344,7 +447,7 @@ export async function gachaArchiveImport(e) {
       }
       if (!section.uid) warnings.push(`文件未带 UID，按${GAME_INFO[targetGame].label} UID ${target.uid} 导入`)
       const key = `${target.game}:${target.uid}`
-      if (!targets.has(key)) targets.set(key, { ...target, recordsByPool: {}, warnings: [] })
+      if (!targets.has(key)) targets.set(key, { game: target.game, uid: target.uid, recordsByPool: {}, warnings: [] })
       const bucket = targets.get(key)
       for (const [pool, list] of Object.entries(section.recordsByPool || {})) {
         const filtered = []
@@ -365,13 +468,13 @@ export async function gachaArchiveImport(e) {
       if (skipped.length) reasons.push(...skipped.slice(0, 5))
       if (rejected.length) {
         for (const r of rejected.slice(0, 5)) {
-          reasons.push(`UID ${r.uid}：${r.reason === "unverified" || r.reason === "uid_not_in_trust" ? "归属未验证（先发 #验证抽卡归属）" : authReasonText(r.reason)}`)
+          reasons.push(`UID ${r.uid}：${authReasonText(r.reason)}`)
         }
       }
-      await e.reply(`没有可导入的目标 UID。\n${reasons.join("\n") || "请确认已绑定并验证该 UID"}`)
+      await e.reply(`没有可导入的目标 UID。\n${reasons.join("\n") || "请先扫码绑定该角色所属账号"}`)
       return true
     }
-    const lines = [`【抽卡归档导入】格式：${parsed.format}`, "确认后将按 id 并集并入归档（只增不减，不改本地抽卡文件）。"]
+    const lines = [`【导入文件】格式：${parsed.format}`, "确认后将按 id 并集并入归档（只增不减，不改本地抽卡文件）。"]
     for (const t of targets.values()) {
       const total = Object.values(t.recordsByPool).reduce((n, l) => n + l.length, 0)
       const poolText = Object.entries(t.recordsByPool)
@@ -387,18 +490,25 @@ export async function gachaArchiveImport(e) {
       run: async (ev) => {
         const out = []
         for (const t of targets.values()) {
-          const res = await importIntoArchive({
-            game: t.game, uid: t.uid, recordsByPool: t.recordsByPool, userId: ev.user_id,
-          })
-          const added = res.totalAfter - res.totalBefore
-          out.push(`${GAME_INFO[t.game]?.label || t.game} UID ${t.uid}：归档 ${res.totalBefore} → ${res.totalAfter}（新增${Math.max(0, added)}条）`)
+          if (!authorizeUserUid({ userId: ev.user_id, game: t.game, uid: t.uid }).ok) {
+            out.push(`UID ${t.uid} 已跳过：账号授权已变化`)
+            continue
+          }
+          try {
+            const res = await importIntoArchive({
+              game: t.game, uid: t.uid, recordsByPool: t.recordsByPool, userId: ev.user_id,
+            })
+            const added = res.totalAfter - res.totalBefore
+            out.push(`${GAME_INFO[t.game]?.label || t.game} UID ${t.uid}：归档 ${res.totalBefore} → ${res.totalAfter}（新增${Math.max(0, added)}条）`)
+          } catch { out.push(`UID ${t.uid} 导入失败：${errorReply()}`) }
         }
-        await ev.reply(`导入完成：\n${out.join("\n")}\n本地抽卡文件未改动；如需同步到当前身份目录请发 #同步抽卡备份`)
+        await ev.reply(`导入结果：\n${out.join("\n")}\n本地抽卡文件未改动；需要补回当前目录时请在 #抽卡记录管理 中选择「同步历史」`)
       },
     })
     await e.reply(lines.join("\n"))
   } catch (err) {
-    await e.reply(`导入失败：${errorReply(err)}\n支持格式：${SUPPORTED_FORMATS.join("、")}`)
+    clearPending(e)
+    await e.reply(`导入失败：${errorReply(err)}\n表格无法判断游戏时，请使用 #抽卡记录管理 导入文件 原神（或星铁）后重新发送文件。\n支持格式：${SUPPORTED_FORMATS.join("、")}`)
   }
   return true
 }
@@ -406,93 +516,110 @@ export async function gachaArchiveImport(e) {
 /** 导出：从 archive 读取全历史，输出所选格式附件 */
 export async function gachaArchiveExport(e) {
   if (!(await checkPrivileged(e))) return true
-  const args = cmdArgs(e, "抽卡归档导出")
+  const args = String(e.msg || '')
   let { game, format, uid } = parseTokens(args)
   format = format || "v4"
-  if (format === "v2" || format === "v3") game = "gs"
-  if (format === "srgf") game = "sr"
-  const { authorized, rejected } = listAuthorizedTargets(e.user_id, { game, uid })
-  if (uid) {
-    const hit = authorized.find((t) => String(t.uid) === String(uid))
-    if (!hit) {
-      const r = rejected.find((x) => String(x.uid) === String(uid))
-      await e.reply(r ? authReasonText(r.reason) : `未找到已授权的 UID ${uid}`)
-      return true
-    }
-    if (game && hit.game !== game) {
-      await e.reply(`UID ${uid} 属于${GAME_INFO[hit.game]?.label || hit.game}，与所选格式/游戏不匹配`)
-      return true
-    }
-    var target = hit
-    game = hit.game
-  } else {
-    let candidates = authorized
-    if (game) candidates = candidates.filter((t) => t.game === game)
-    if (!candidates.length) {
-      await e.reply(game ? `${GAME_INFO[game]?.label || game}没有已绑定并验证的 UID，请先绑定/发送 #验证抽卡归属` : "没有已绑定并验证的 UID，请先绑定/发送 #验证抽卡归属")
-      return true
-    }
-    target = candidates[0]
-    game = target.game
-    uid = target.uid
+  const formatGame = ['v2', 'v3'].includes(format) ? 'gs' : format === 'srgf' ? 'sr' : ''
+  if (game && formatGame && game !== formatGame) {
+    await e.reply('所选游戏与导出格式不匹配')
+    return true
   }
-  try {
-    const data = exportArchive({ game, uid, format })
-    const dir = path.join(os.tmpdir(), "xiaoyao-gacha-export")
-    fs.mkdirSync(dir, { recursive: true })
-    const filePath = path.join(dir, `${Date.now()}_${data.filename}`)
-    fs.writeFileSync(filePath, data.buffer)
-    let sent = false
+  game = game || formatGame
+  const { authorized, rejected } = await ensureAuthorizedTargets(e.user_id, { game, uid })
+  const targets = [...new Map(authorized.map(t => [`${t.game}:${t.uid}`, { game: t.game, uid: t.uid }])).values()]
+  if (!targets.length) {
+    await e.reply(`没有可导出的已授权角色。\n${rejected.slice(0, 5).map(t => `UID ${t.uid}：${authReasonText(t.reason)}`).join('\n') || '请先扫码绑定账号'}`)
+    return true
+  }
+  if (targets.length > 1) {
+    setSession(e, { mode: 'export', targets, format })
     try {
-      if (e.group?.sendFile) { await e.group.sendFile(filePath); sent = true }
-      else if (e.friend?.sendFile) { await e.friend.sendFile(filePath); sent = true }
-    } catch (err) {
-      Bot.logger.warn(`[抽卡归档] 发送导出文件失败：${err?.message || err}`)
-    }
-    if (sent) {
-      try { fs.unlinkSync(filePath) } catch { }
-      await e.reply(`${GAME_INFO[game]?.label || game} UID ${uid} 导出完成（${format}）：${data.filename}`)
-    } else {
-      await e.reply(`导出文件已生成（${format}，UID ${uid}）：\n${filePath}\n当前适配器无法直接发送文件，请主人从服务器取回`)
-    }
-  } catch (err) {
-    await e.reply(`导出失败：${errorReply(err)}`)
+      await e.reply(`请选择导出角色（${format}）：\n${targets.map((t, i) => `${i + 1}. ${GAME_INFO[t.game].label} UID ${t.uid}`).join('\n')}\n回复序号选择，「取消」放弃（5 分钟内有效）`)
+    } catch (err) { sessions.delete(pendingKey(e)); throw err }
+    return true
   }
+  return sendExport(e, { ...targets[0], format })
+}
+
+async function sendExport(e, { game, uid, format }) {
+  if (!(await checkPrivileged(e))) return true
+  await withKeyLock(`user:${e.user_id}`, async () => {
+    if (!authorizeUserUid({ userId: e.user_id, game, uid }).ok) {
+      await e.reply('账号授权已变化，未导出；请重新打开 #抽卡记录管理')
+      return
+    }
+    let dir
+    try {
+      const data = exportArchive({ game, uid, format })
+      if (!e.friend?.sendFile) {
+        await e.reply('当前适配器不能发送文件，未生成导出副本')
+        return
+      }
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xiaoyao-gacha-export-'))
+      const filePath = path.join(dir, path.basename(data.filename))
+      const temp = filePath + '.tmp'
+      fs.writeFileSync(temp, data.buffer)
+      if (!fs.readFileSync(temp).equals(data.buffer)) throw new Error('导出校验失败')
+      fs.renameSync(temp, filePath)
+      await e.friend.sendFile(filePath)
+      await e.reply(`${GAME_INFO[game].label} UID ${uid} 导出完成（${format}）：${data.filename}`)
+    } catch {
+      await e.reply('导出或发送失败，请稍后从 #抽卡记录管理 重试')
+    } finally {
+      if (dir) {
+        try {
+          for (const name of fs.readdirSync(dir)) fs.unlinkSync(path.join(dir, name))
+          fs.rmdirSync(dir)
+        } catch { globalThis.Bot?.logger?.warn?.('[抽卡归档] 导出临时文件清理失败') }
+      }
+    }
+  })
   return true
 }
 
 /** 手动同步：展示风险说明并要求确认 */
 export async function gachaArchiveSync(e) {
   if (!(await checkPrivileged(e))) return true
-  const args = cmdArgs(e, "同步抽卡备份")
+  clearPending(e)
+  const args = String(e.msg || '')
   const { game, uid } = parseTokens(args)
-  const { authorized, rejected } = listAuthorizedTargets(e.user_id, { game, uid })
+  const { authorized, rejected } = await ensureAuthorizedTargets(e.user_id, { game, uid })
+  const targets = [...new Map(authorized.map(t => [`${t.game}:${t.uid}`, { game: t.game, uid: t.uid }])).values()]
   if (!authorized.length) {
     const reasons = rejected.slice(0, 5).map((r) => `UID ${r.uid}：${authReasonText(r.reason)}`)
-    await e.reply(`没有可同步的 UID。\n${reasons.join("\n") || "请先绑定并验证 UID（#验证抽卡归属）"}`)
+    await e.reply(`没有可同步的 UID。\n${reasons.join("\n") || "请先扫码绑定账号"}`)
     return true
   }
   const lines = [
-    "【同步抽卡备份 · 风险说明】",
+    "【同步历史 · 确认】",
+    game || uid ? "范围：按指定游戏或 UID 筛选已授权角色。" : "范围：当前身份全部已授权的原神、星铁角色，一次确认集中同步。",
+    "复用账号授权；只在缺少有效授权时补验，不向官方拉取抽卡记录。",
     "将把所选 UID 的归档与所有别名目录的并集写回你当前身份目录，可能补入本地此前没有的老记录；字段形态可能混用规范化/原始接口两种。",
     "不会删除归档里的记录；如需离线留存，建议先执行现有 #导出记录 或手动复制 data/gachaJson、data/srJson 目录。",
     "若当前身份刚用提瓦特小助手覆盖过本地或删除过本地记录，同步会按并集补回归档历史，属预期行为。",
     "",
-    "目标：",
-    ...authorized.map((t) => `- ${GAME_INFO[t.game]?.label || t.game} UID ${t.uid}`),
+    `目标（${targets.length} 个）：`,
+    ...targets.map((t) => `- ${GAME_INFO[t.game]?.label || t.game} UID ${t.uid}`),
+    ...rejected.slice(0, 5).map(r => `已跳过 UID ${r.uid}：${authReasonText(r.reason)}`),
     "",
     "回复「确认」执行，「取消」放弃（5 分钟内有效）",
   ]
   setPending(e, {
     action: "sync",
     run: async (ev) => {
+      if (!(await checkPrivileged(ev))) return
       const out = []
-      for (const t of authorized) {
+      for (const t of targets) {
         try {
+          const auth = authorizeUserUid({ userId: ev.user_id, game: t.game, uid: t.uid })
+          if (!auth.ok) {
+            out.push(`${GAME_INFO[t.game]?.label || t.game} UID ${t.uid} 已跳过：${authReasonText(auth.reason)}`)
+            continue
+          }
           const res = await syncArchiveToUser({ game: t.game, uid: t.uid, userId: ev.user_id })
           out.push(`${GAME_INFO[t.game]?.label || t.game} UID ${t.uid}：归档 ${res.beforeTotal} → ${res.afterTotal} 条，已写回当前目录`)
           if (res.invalidAliases?.length) {
-            out.push(`  警告：部分别名目录有无法读取的文件（${res.invalidAliases[0].invalid[0]}）`)
+            out.push('警告：部分历史副本无法读取，已跳过；请保留原件并检查')
           }
         } catch (err) {
           out.push(`${GAME_INFO[t.game]?.label || t.game} UID ${t.uid} 同步失败：${errorReply(err)}`)
@@ -501,130 +628,81 @@ export async function gachaArchiveSync(e) {
       await ev.reply(out.join("\n"))
     },
   })
-  await e.reply(lines.join("\n"))
+  try { await e.reply(lines.join("\n")) } catch (err) { clearPending(e); throw err }
   return true
 }
 
 /** 校验单条 yaml 凭据：exchange aid==stuid + userGameInfo 含 uid */
-async function verifyLiveEntry(userId, uid, game, entry) {
+async function verifyLiveEntry(userId, uid, game, entry, cache = new Map()) {
   if (!entry?.stoken || !entry?.stuid) return { ok: false, kind: "inconclusive", msg: "yaml 缺少 stoken/stuid" }
   const e2 = { user_id: userId, uid: String(uid), isPrivate: true }
-  let api
   try {
-    api = new miHoYoApi(e2)
-  } catch (err) {
-    return { ok: false, kind: "inconclusive", msg: `初始化接口失败：${err.message}` }
-  }
-  let ex
-  try {
-    ex = await api.getData("exchange", { token: entry.stoken, mid: entry.mid })
-  } catch (err) {
-    return { ok: false, kind: "inconclusive", msg: `exchange 请求失败：${err.message}` }
-  }
-  if (!ex || ex.retcode !== 0) {
-    return {
-      ok: false,
-      kind: ex?.retcode === -100 ? "expired" : "inconclusive",
-      msg: ex?.message ? `exchange ${ex.retcode || ""}：${ex.message}` : "exchange 无响应",
+    const accountKey = `${entry.stuid}:${credentialFingerprint(entry)}`
+    if (!cache.has(accountKey)) cache.set(accountKey, new miHoYoApi(e2).getData("exchange", { token: entry.stoken, mid: entry.mid }))
+    const ex = await cache.get(accountKey)
+    if (!ex || ex.retcode !== 0) {
+      return {
+        ok: false,
+        kind: ex?.retcode === -100 ? "expired" : "inconclusive",
+        msg: ex?.retcode === -100 ? '登录态失效，请重新扫码绑定' : '暂时无法确认账号授权，请稍后重试或重新扫码绑定',
+      }
     }
-  }
-  const aid = ex?.data?.user_info?.aid ?? ex?.data?.user_info?.account_id ?? ex?.data?.aid
-  if (String(aid ?? "") !== String(entry.stuid ?? "")) {
-    return { ok: false, kind: "inconclusive", msg: "exchange 返回的账号与绑定记录不一致" }
-  }
-  const cookieToken = ex?.data?.token?.token || ex?.data?.cookie_token || ""
-  const cookie = `ltoken=${entry.ltoken || ""};ltuid=${entry.stuid};cookie_token=${cookieToken};account_id=${entry.stuid};`
-  e2.cookie = cookie
-  let api2
-  try {
-    api2 = new miHoYoApi(e2)
+    const aid = ex?.data?.user_info?.aid ?? ex?.data?.user_info?.account_id ?? ex?.data?.aid
+    if (String(aid ?? "") !== String(entry.stuid ?? "")) {
+      return { ok: false, kind: "inconclusive", msg: "账号与当前绑定不一致，请重新扫码绑定" }
+    }
+    const cookieToken = ex?.data?.token?.token || ex?.data?.cookie_token || ""
+    const cookie = `ltoken=${entry.ltoken || ""};ltuid=${entry.stuid};cookie_token=${cookieToken};account_id=${entry.stuid};`
+    e2.cookie = cookie
+    const api2 = new miHoYoApi(e2)
     api2.cookie = cookie
-  } catch (err) {
-    return { ok: false, kind: "inconclusive", msg: `初始化角色接口失败：${err.message}` }
-  }
-  const boardKey = game === "sr" ? "honkaisr" : "genShin"
-  const board = mysTool.boards?.[boardKey]
-  if (!board) return { ok: false, kind: "inconclusive", msg: "未找到游戏板块配置" }
-  let res
-  try {
-    res = await api2.getData("userGameInfo", { name: board.name })
-  } catch (err) {
-    return { ok: false, kind: "inconclusive", msg: `查询角色失败：${err.message}` }
-  }
-  if (!res || res.retcode !== 0) {
-    return {
-      ok: false,
-      kind: res?.retcode === -100 ? "expired" : "inconclusive",
-      msg: res?.message ? `查询角色 ${res.retcode || ""}：${res.message}` : "查询角色无响应",
+    const boardKey = game === "sr" ? "honkaisr" : "genShin"
+    const board = mysTool.boards?.[boardKey]
+    if (!board) return { ok: false, kind: "inconclusive", msg: "未找到游戏板块配置" }
+    const roleKey = `${accountKey}:${game}`
+    if (!cache.has(roleKey)) cache.set(roleKey, api2.getData("userGameInfo", { name: board.name }))
+    const res = await cache.get(roleKey)
+    if (!res || res.retcode !== 0) {
+      return {
+        ok: false,
+        kind: res?.retcode === -100 ? "expired" : "inconclusive",
+        msg: res?.retcode === -100 ? '登录态失效，请重新扫码绑定' : '角色授权暂时无法确认，请稍后重试或重新扫码绑定',
+      }
     }
-  }
-  const list = res?.data?.list || []
-  if (!list.some((x) => String(x.game_uid) === String(uid))) {
-    return { ok: false, kind: "inconclusive", msg: "角色列表里不包含该 UID" }
-  }
-  return { ok: true, kind: "ok", msg: "通过" }
-}
-
-/** 验证归属：仅认 yaml stoken，完成一次 L1 后写入 trust.json */
-export async function gachaArchiveVerify(e) {
-  if (!(await checkPrivileged(e))) return true
-  const args = cmdArgs(e, "验证抽卡归属")
-  const { game, uid } = parseTokens(args)
-  const entries = listBoundEntries(e.user_id).filter((item) => {
-    if (uid && String(item.uid) !== String(uid)) return false
-    if (game) {
-      const g = inferGameForEntry(item.uid, item.entry, { userId: e.user_id })
-      if (g && g !== game) return false
+    const list = Array.isArray(res?.data?.list) ? res.data.list : []
+    if (!list.some((x) => String(x.game_uid) === String(uid))) {
+      return { ok: false, kind: "inconclusive", msg: "官方角色列表不包含该 UID，请核对角色或重新扫码绑定" }
     }
-    return true
-  })
-  if (!entries.length) {
-    await e.reply("没有找到已绑定的 yaml stoken 条目；请先重新【#扫码绑定】或发送 stoken 绑定（旧 CK 不能作为兜底）")
-    return true
+    return { ok: true, kind: "ok", msg: "通过" }
+  } catch {
+    return { ok: false, kind: 'inconclusive', msg: '暂时无法确认账号授权，请稍后重试或重新扫码绑定' }
   }
-  const lines = ["【验证抽卡归属】"]
-  for (const item of entries) {
-    const g = game || inferGameForEntry(item.uid, item.entry, { userId: e.user_id })
-    if (g !== "gs" && g !== "sr") {
-      lines.push(`UID ${item.uid}：无法判断游戏，跳过（请注明原神/星铁）`)
-      continue
-    }
-    const res = await verifyLiveEntry(e.user_id, item.uid, g, item.entry)
-    if (!res.ok) {
-      lines.push(`UID ${item.uid}（${GAME_INFO[g]?.label || g}）：未通过（${res.msg}）`)
-      continue
-    }
-    try {
-      await upsertTrust({
-        userId: e.user_id,
-        ltuid: String(item.entry.stuid),
-        uidsByGame: { [g]: [String(item.uid)] },
-        method: "live",
-        credentialFp: credentialFingerprint(item.entry),
-        lastResult: "ok",
-      })
-      lines.push(`UID ${item.uid}（${GAME_INFO[g]?.label || g}）：验证通过，已写入信任记录`)
-    } catch (err) {
-      lines.push(`UID ${item.uid}：验证通过但写入 trust 失败（${errorReply(err)}）`)
-    }
-  }
-  await e.reply(lines.join("\n"))
-  return true
 }
 
 /** 确认/取消：只有本用户有 pending 时才消费，否则返回 false 交回其它插件 */
 export async function gachaArchiveConfirm(e) {
+  return withKeyLock(`gachaManage:${pendingKey(e)}`, () => confirmOperation(e))
+}
+
+async function confirmOperation(e) {
   const p = getPending(e)
-  if (!p) return false
   const text = String(e.msg || "").trim()
+  if (!p) {
+    if (text !== '取消' || !getSession(e)) return false
+    sessions.delete(pendingKey(e))
+    await e.reply('已取消')
+    return true
+  }
   if (!/^(确认|确定|取消)$/.test(text)) return false
   clearPending(e)
+  sessions.delete(pendingKey(e))
   if (text === "取消") {
     await e.reply("已取消")
     return true
   }
+  if (!(await checkPrivileged(e))) return true
   try {
-    await p.run(e)
+    await withKeyLock(`user:${e.user_id}`, () => p.run(e))
   } catch (err) {
     await e.reply(`操作失败：${errorReply(err)}`)
   }

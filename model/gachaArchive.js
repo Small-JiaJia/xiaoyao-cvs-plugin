@@ -364,7 +364,7 @@ export async function absorbLocalIntoArchive({ game, uid, userId, rootDir, yamlD
 }
 
 /**
- * 手动全量同步（#同步抽卡备份 确认后调用）：
+ * 手动全量同步（抽卡记录管理中确认后调用）：
  * 汇总该 UID 所有别名目录 + archive 的并集，写 archive，并写回当前发起者目录。
  */
 export async function syncArchiveToUser({ game, uid, userId, rootDir, yamlDir } = {}) {
@@ -616,7 +616,7 @@ export function loadTrust(opts = {}) {
     return json
   } catch {
     // 信任记录损坏时按空记录处理，并在日志留痕；避免命令入口出现未捕获异常。
-    // 由下一次绑定或 #验证抽卡归属 重建该文件。
+    // 由下一次绑定或管理操作按需补验重建该文件。
     globalThis.Bot?.logger?.warn?.('[抽卡归档] trust.json 无法读取或格式错误，按空记录处理')
     return { version: 1, bindings: {} }
   }
@@ -658,7 +658,7 @@ export async function upsertTrust({ rootDir, userId, ltuid, uidsByGame = {}, met
       ...prev,
       user_id: user,
       ltuid: lt,
-      uids: mergeUidMaps(prev.uids, uidsByGame),
+      uids: mergeUidMaps(prev.credentialFp === credentialFp ? prev.uids : {}, uidsByGame),
       verifiedAt: new Date().toISOString(),
       method,
       ...(credentialFp ? { credentialFp } : {}),
@@ -770,13 +770,33 @@ export function authorizeUserUid({ userId, uid, game = "", rootDir, yamlDir } = 
   const fp = credentialFingerprint(entry)
   const trust = loadTrust({ rootDir })
   const binding = trust.bindings?.[trustKey(userId, entry.stuid)]
-  if (!binding || !binding.credentialFp || binding.credentialFp !== fp) {
+  if (!binding || !['live', 'gacha'].includes(binding.method) || binding.lastResult !== 'ok' || !binding.credentialFp || binding.credentialFp !== fp) {
     return { ok: false, reason: "unverified", entry, binding }
   }
   const games = game ? [game] : Object.keys(binding.uids || {})
   const listed = games.some((g) => Array.isArray(binding.uids?.[g]) && binding.uids[g].map(String).includes(U))
   if (!listed) return { ok: false, reason: "uid_not_in_trust", entry, binding }
   return { ok: true, entry, binding, fingerprint: fp }
+}
+
+/** 链接代更新只选择唯一的当前强验证身份，不按抽卡目录或历史绑定猜号主。 */
+export function resolveGachaOwner({ uid, game, rootDir, yamlDir, preferredUserId } = {}) {
+  const g = assertGame(game)
+  const U = assertUid(uid)
+  const candidates = new Set()
+  const trust = loadTrust({ rootDir })
+  for (const binding of Object.values(trust.bindings || {})) {
+    if (!binding || !['live', 'gacha'].includes(binding.method) || binding.lastResult !== 'ok') continue
+    const userId = String(binding.user_id || '').trim()
+    if (!userId || /[\\/]|\.\./.test(userId)) continue
+    const uids = binding.uids?.[g.key]
+    if (!Array.isArray(uids) || !uids.map(String).includes(U)) continue
+    if (authorizeUserUid({ userId, uid: U, game: g.key, rootDir, yamlDir }).ok) candidates.add(userId)
+  }
+  if (preferredUserId && candidates.has(String(preferredUserId))) return { ok: true, userId: String(preferredUserId) }
+  if (!candidates.size) return { ok: false, reason: 'owner_not_found' }
+  if (candidates.size !== 1) return { ok: false, reason: 'owner_ambiguous' }
+  return { ok: true, userId: [...candidates][0] }
 }
 
 /**

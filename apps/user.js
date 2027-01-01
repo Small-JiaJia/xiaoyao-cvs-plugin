@@ -10,11 +10,13 @@ import {
 } from '../components/Changelog.js';
 import gsCfg from '../model/gsCfg.js';
 import fs from "fs";
+import { randomUUID } from 'node:crypto'
 import YAML from 'yaml'
 import User from "../model/user.js"
 import { refreshCk, listAccounts, saveRefreshedCk } from "../model/mys/ckRefresh.js"
 import { withKeyLock } from "../components/asyncLock.js"
 import { absorbLocalIntoArchive, noteGachaSuccess } from "../model/gachaArchive.js"
+import { updateOwnerFromLink } from '../model/gachaLink.js'
 
 export const rule = {
 	userInfo: {
@@ -24,6 +26,10 @@ export const rule = {
 	gclog: {
 		reg: "^#*(更新|获取|导出)抽卡记录$",
 		describe: "更新抽卡记录"
+	},
+	gachaLink: {
+		reg: "^https?://(?:public-operation-hk(?:4e|rpg)(?:-sg)?\\.(?:mihoyo|hoyoverse)\\.com/|(?:webstatic(?:-sea)?|act)\\.(?:mihoyo|hoyoverse)\\.com/(?:sr/)?event/)(?!user-game-search/)[^\\s]+[?&]authkey=[^\\s]+$",
+		describe: "抽卡链接更新与归档"
 	},
 	gcPaylog: { //避免指令冲突
 		reg: "^#*(刷新|获取|导出)(充值|氪金)记录$",
@@ -89,56 +95,69 @@ export async function userInfo(e, {
 		scale: 1.2
 	})
 }
+async function loadPayLogHost() {
+	return import(`file://${_path}/plugins/genshin/apps/payLog.js`)
+}
+
 export async function gcPaylog(e) {
-	let user = new User(e);
-	await user.cookie(e)
-	let redis_Data = await redis.get(`xiaoyao:gcPaylog:${e.user_id}`);
-	if (redis_Data) {
-		let time = redis_Data * 1 - Math.floor(Date.now() / 1000);
-		e.reply(`请求过快,请${time}秒后重试...`);
-		return true;
-	}
-	let isGet = /导出|获取/.test(e.msg)
-	if (!e.isPrivate && isGet) {
-		e.reply("请私聊发送")
-		return true;
-	}
-	let authkey = await getAuthKey(e, user,{auth_appid:'csc'})
-	if (!authkey) {
-		return true;
-	}
-	let url = `https://webstatic.mihoyo.com/event/user-game-search/hk4e/index.html?selfquery_type=3&lang=zh-cn&sign_type=2&auth_appid=csc&authkey_ver=1&authkey=${encodeURIComponent(authkey)}&game_biz=hk4e_cn&app_client=bbs&type=3&size=6&region=${e.region}&end_id=`
-	e.msg = url
-	// e.reply(e.msg)
-	let sendMsg = [];
-	e.reply("充值记录获取中请稍等...")
-	e._reply = e.reply;
-	e.reply = (msg) => {
-		sendMsg.push(msg)
-	}
-	if (isGet) {
-		sendMsg = [...sendMsg, ...[1, `uid:${e.uid}`, e.msg]]
-	} else {
-		let time = (user.configSign.gclogEx || 5) * 60
-		redis.set(`xiaoyao:gcPaylog:${e.user_id}`, Math.floor(Date.now() / 1000) + time, { //数据写入缓存避免重复请求
-			EX: time
-		});
-		if (isV3) {
-			let { payLog } = (await import(`file://${_path}/plugins/genshin/apps/payLog.js`))
-			let pl = (new payLog())
-			e.isGroup = false;
-			pl.e = e
-			await pl.getAuthKey(e)
-			e._reply(sendMsg[1]);
-			return true;
-			// await (new payLog()).payLog(e)
-		} else {
-			e._reply(`V2暂不支持`);
-			return false
+	return withKeyLock(`payLog:${e.user_id}`, () => gcPaylogInner(e))
+}
+
+async function gcPaylogInner(e) {
+	const originalReply = e.reply
+	const originalMsg = e.msg
+	try {
+		if (!e.isPrivate || e.isGroup) {
+			await e.reply("请私聊发送")
+			return true
 		}
+		const isGet = /导出|获取/.test(e.msg)
+		if (!isV3 && !isGet) {
+			await e.reply("V2暂不支持刷新充值记录")
+			return true
+		}
+		const cacheKey = `xiaoyao:gcPaylog:${e.user_id}`
+		const cached = await redis.get(cacheKey)
+		if (cached) {
+			const time = Math.max(0, Number(cached) - Math.floor(Date.now() / 1000))
+			await e.reply(`请求过快,请${time}秒后重试...`)
+			return true
+		}
+		const user = new User(e)
+		await user.cookie(e)
+		const authkey = await getAuthKey(e, user, { auth_appid: 'csc' })
+		if (!authkey) return true
+		const url = `https://webstatic.mihoyo.com/event/user-game-search/hk4e/index.html?selfquery_type=3&lang=zh-cn&sign_type=2&auth_appid=csc&authkey_ver=1&authkey=${encodeURIComponent(authkey)}&game_biz=hk4e_cn&app_client=bbs&type=3&size=6&region=${e.region}&end_id=`
+		if (isGet) {
+			await e.reply(`uid:${e.uid}\n链接包含敏感凭据，请勿转发。\n${url}`)
+			return true
+		}
+		await e.reply("充值记录获取中请稍等...")
+		const { payLog } = await loadPayLogHost()
+		const pl = new payLog()
+		const messages = []
+		e.msg = url
+		// 宿主可能只回复一条错误，不能按消息位置猜测图片。
+		e.reply = async (...args) => { messages.push(args); return true }
+		pl.e = e
+		const handled = await pl.getAuthKey()
+		e.reply = originalReply
+		for (const args of messages) await originalReply.apply(e, args)
+		if (!handled || !messages.length) {
+			await e.reply("充值记录未完成，请私聊发送 #充值记录帮助 查看宿主教程后重试。")
+			return true
+		}
+		const time = (user.configSign.gclogEx || 5) * 60
+		await redis.set(cacheKey, Math.floor(Date.now() / 1000) + time, { EX: time })
+	} catch {
+		Bot.logger.warn('[充值记录] 获取或发送失败')
+		try { await originalReply.call(e, '充值记录获取失败，请稍后重试；若持续失败，请私聊发送 #充值记录帮助 查看宿主教程。') }
+		catch { Bot.logger.warn('[充值记录] 失败提示发送失败') }
+	} finally {
+		e.reply = originalReply
+		e.msg = originalMsg
 	}
-	await utils.replyMake(e, sendMsg, 1)
-	return true;
+	return true
 }
 // 宿主 logUrl() 的返回值是统计结果，并不能证明有卡池更新成功。
 async function updateAndArchive(e, GachaLog) {
@@ -172,7 +191,7 @@ async function updateAndArchive(e, GachaLog) {
 		result = await absorbLocalIntoArchive({ ...target, fetchedPools: Object.fromEntries(fetched) })
 	} catch {
 		Bot.logger.warn(`[抽卡归档] uid:${uid} 归档失败，请检查本地与归档文件`)
-		return `【归档结果】${status}，归档失败。请私聊发送 #抽卡归档盘点 核对。`
+		return `【归档结果】${status}，归档失败。请私聊发送 #抽卡记录管理 核对。`
 	}
 	if (result.totalAfter == null) return `【归档结果】${status}，本地暂无可归档记录，本次未归档。`
 	await noteGachaSuccess(target)
@@ -181,7 +200,82 @@ async function updateAndArchive(e, GachaLog) {
 	return `【归档结果】${status}\n归档成功：${result.totalBefore} → ${result.totalAfter} 条，新增 ${added} 条，同 ID 字段冲突 ${result.conflicts} 条`
 }
 
+function parseGachaLink(message) {
+	const text = String(message || '').trim()
+	if (!/^https?:\/\/\S+$/.test(text)) return null
+	let url
+	try { url = new URL(text) } catch { return null }
+	if (url.username || url.password || url.port) return null
+	const params = url.searchParams
+	if (params.getAll('authkey').length !== 1 || !params.get('authkey')?.trim() || params.get('auth_appid') === 'csc') return null
+	let game = ''
+	if (/^public-operation-hk4e(?:-sg)?\.(?:mihoyo|hoyoverse)\.com$/.test(url.hostname) && url.pathname === '/gacha_info/api/getGachaLog') {
+		game = 'gs'
+	} else if (/^public-operation-hkrpg(?:-sg)?\.(?:mihoyo|hoyoverse)\.com$/.test(url.hostname) && /^\/common\/gacha_record\/api\/get(?:Ld)?GachaLog$/.test(url.pathname)) {
+		game = 'sr'
+	} else if (/^(?:webstatic(?:-sea)?|act)\.(?:mihoyo|hoyoverse)\.com$/.test(url.hostname) && /^\/(?:sr\/)?event\/[^/]+\/index\.html$/.test(url.pathname)) {
+		if (/^\/sr\/event\//.test(url.pathname)) game = 'sr'
+		else if (/gacha/i.test(url.pathname)) game = 'gs'
+	}
+	if (!game) return null
+	const biz = params.get('game_biz')
+	const region = params.get('region')
+	if (biz && !(game === 'sr' ? /^hkrpg_(?:cn|global)$/ : /^hk4e_(?:cn|global)$/).test(biz)) return null
+	if (region && !(game === 'sr' ? /^prod_/ : /^(?:cn_|os_)/).test(region)) return null
+	return { game, params: params.toString() }
+}
+
+async function loadGachaHost() {
+	const { default: GachaLog } = await import(`file://${_path}/plugins/genshin/model/gachaLog.js`)
+	const { gcLog } = await import(`file://${_path}/plugins/genshin/apps/gcLog.js`)
+	return { GachaLog, gcLog }
+}
+
+export async function gachaLink(e) {
+	const link = parseGachaLink(e.msg)
+	if (!link || !isV3) return false
+	const previousLogFnc = e.logFnc
+	e.logFnc = '[抽卡记录][链接更新]'
+	try {
+		const { GachaLog, gcLog } = await loadGachaHost()
+		const { receipt, data } = await updateOwnerFromLink({ e, link, GachaLog })
+		await e.reply(receipt)
+		if (data) {
+			const view = new gcLog()
+			view.e = { ...e, isSr: link.game === 'sr' }
+			const saveId = randomUUID()
+			try {
+				await view.renderImg('genshin', 'html/gacha/gacha-log', { ...data, saveId })
+			} catch {
+				Bot.logger.warn('[抽卡归档] 链接更新统计图生成失败')
+				await e.reply('统计图生成失败，更新与归档结果以上方回执为准。')
+			} finally {
+				try { fs.unlinkSync(`${_path}/temp/html/genshin/html/gacha/gacha-log/${saveId}.html`) } catch {}
+			}
+		}
+	} catch {
+		Bot.logger.warn('[抽卡归档] 链接处理失败')
+		try { await e.reply('抽卡链接处理失败，请稍后重试。') } catch {
+			Bot.logger.warn('[抽卡归档] 链接处理结果发送失败')
+		}
+	} finally {
+		e.msg = '[抽卡链接已处理]'
+		if (previousLogFnc === undefined) delete e.logFnc
+		else e.logFnc = previousLogFnc
+		if (e.isGroup) {
+			try { await e.reply('已收到链接，请撤回', false, { at: true }) } catch {
+				Bot.logger.warn('[抽卡归档] 链接撤回提醒发送失败')
+			}
+		}
+	}
+	return true
+}
+
 export async function gclog(e) {
+	return withKeyLock(`gachaUpdate:${e.isSr ? 'sr' : 'gs'}:${e.user_id}`, () => gclogInner(e))
+}
+
+async function gclogInner(e) {
 	let user = new User(e);
 	await user.cookie(e)
 	let redis_Data = await redis.get(`xiaoyao:gclog:${e.user_id}`);
@@ -239,19 +333,21 @@ async function getAuthKey(e, user,data={
 }) {
 	e.region = getServer(e.uid)
 	let authkeyrow = await user.getData("authKey", data);
-	if (!authkeyrow?.data) {
-		const msg = String(authkeyrow?.message || "接口无响应")
+	if (authkeyrow?.retcode !== 0 || !authkeyrow?.data?.authkey) {
+		const code = Number.isInteger(authkeyrow?.retcode) ? authkeyrow.retcode : 'unknown'
 		// genAuthKey 只认 stoken 会话，ck（cookie_token）取不到 authkey。
 		// 区分「本地根本没有 stoken」和「stoken 过期」，文案才不会误导用户反复 #刷新ck
 		const localSk = user.getStoken(e.user_id) || {}
 		const noSk = !localSk?.stoken
 		const tip = noSk
-			? "本地没有这个 uid 的 stoken（ck 换不到抽卡 authkey），请重新【#扫码绑定】"
-			: /登录状态失效|登录失效|stoken/i.test(msg)
+			? "本地没有该角色的 stoken，请重新【#扫码绑定】"
+			: code === -100
 				? "stoken 已失效，请重新【#扫码绑定】后再试"
-				: msg
-		Bot.logger.warn(`[authKey] uid:${e.uid} retcode:${authkeyrow?.retcode} msg:${msg} 本地stoken:${noSk ? "无" : "有"}`)
-		e.reply(`uid:${e.uid},authkey获取失败：${tip}`)
+				: code === 1016
+					? "角色与通行证账号不匹配，请检查当前原神角色绑定"
+					: "接口暂时不可用，请稍后重试"
+		Bot.logger.warn(`[authKey] retcode:${code} 本地stoken:${noSk ? "无" : "有"}`)
+		await e.reply(`查询凭据获取失败（错误码：${code}）：${tip}`)
 		return false;
 	}
 	return authkeyrow.data["authkey"];

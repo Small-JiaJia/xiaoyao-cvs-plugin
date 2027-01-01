@@ -4,18 +4,15 @@ import gsCfg from "../model/gsCfg.js"
 import { versionInfo, help } from "./help.js"
 import { Note, DailyNoteTask, Note_appoint, noteTask, pokeNote } from "./Note.js"
 import { rule as adminRule, sysCfg, updateTemp, updateMiaoPlugin, testPrivate } from "./admin.js"
-import { rule as userRule, delSign, updCookie, userInfo, gclog, mytoken, gcPaylog, bindStoken, bindLogin_ticket, cloudToken } from "./user.js"
+import { rule as userRule, delSign, updCookie, userInfo, gclog, gachaLink, mytoken, gcPaylog, bindStoken, bindLogin_ticket, cloudToken } from "./user.js"
 import { rule as signRule, sign, bbsSign, cloudSign, seach, cookiesDocHelp, signTask, signBan } from "./sign.js"
 import { rule as topupLoginRule, qrCodeLogin, UserPassMsg } from "./mhyTopUpLogin.js"
 import { rule as redeemRule, redeemCodeCmd, redeemAutoTask } from "./redeem.js"
 import { pushMessage } from "../model/push.js"
 import {
   rule as gachaArchiveRule,
-  gachaArchiveAudit,
-  gachaArchiveImport,
-  gachaArchiveExport,
-  gachaArchiveSync,
-  gachaArchiveVerify,
+  gachaArchiveManage,
+  gachaArchiveContext,
   gachaArchiveConfirm,
 } from "./gachaArchive.js"
 
@@ -33,6 +30,7 @@ export {
   redeemAutoTask,
   UserPassMsg,
   gclog,
+  gachaLink,
   mytoken,
   bindStoken,
   updateMiaoPlugin,
@@ -51,11 +49,8 @@ export {
   DailyNoteTask,
   noteTask,
   Note,
-  gachaArchiveAudit,
-  gachaArchiveImport,
-  gachaArchiveExport,
-  gachaArchiveSync,
-  gachaArchiveVerify,
+  gachaArchiveManage,
+  gachaArchiveContext,
   gachaArchiveConfirm
 }
 

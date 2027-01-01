@@ -29,6 +29,7 @@ export class atlas extends plugin {
   }
 
   accept() {
+    if (!this.e.msg && (this.e.file || (Array.isArray(this.e.message) && this.e.message.some(m => m?.type === 'file')))) this.e.msg = '[文件]'
     if (this.event === "notice.*.poke" && this.e.target_id === Bot.uin) {
       this.e.user_id = this.e.operator_id
       this.e.msg = "#poke#"
@@ -37,7 +38,8 @@ export class atlas extends plugin {
   }
 
   async dispatch(e) {
-    let msg = e.original_msg || ""
+    const hasFile = Boolean(e.file || (Array.isArray(e.message) && e.message.some(m => m?.type === 'file')))
+    let msg = e.original_msg || e.msg || (hasFile ? '[文件]' : '')
     if (!msg) return false
 
     e.checkAuth = async function(cfg) {
@@ -51,7 +53,7 @@ export class atlas extends plugin {
       let cfg = Apps.rule[fn]
       // eslint-disable-next-line import/namespace
       let handler = Apps[fn]
-      if (handler && new RegExp(cfg.reg).test(msg)) {
+      if (handler && ((cfg.file && hasFile) || new RegExp(cfg.reg).test(msg))) {
         let ret = await handler(e, { render })
         if (ret === true) return true
       }

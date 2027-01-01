@@ -30,7 +30,12 @@ export const helpList = [
       {
         icon: 75,
         title: "#更新抽卡记录",
-        desc: "（更新|获取） 抽卡记录"
+        desc: "更新记录；获取链接请私聊"
+      },
+      {
+        icon: 75,
+        title: "#抽卡记录管理",
+        desc: "保存情况、同步历史、文件导入与导出（私聊）"
       },
       {
         icon: 74,

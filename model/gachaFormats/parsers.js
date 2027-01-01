@@ -349,7 +349,7 @@ function detectTableGame(sheets, hint, hasSheetNames) {
 function parseTable(sheets, options = {}, formatLabel = "Excel") {
   const game = detectTableGame(sheets, options.gameHint || "", true)
   if (!game) {
-    throw new Error("无法判断这份表格是原神还是星铁，请把指令写成 #抽卡归档导入 原神 或 #抽卡归档导入 星铁")
+    throw new Error("无法判断这份表格是原神还是星铁，请使用 #抽卡记录管理 导入文件 原神 或 #抽卡记录管理 导入文件 星铁")
   }
   const rawByPool = {}
   const warnings = []
@@ -446,7 +446,7 @@ function parseCsv(text, options = {}) {
     }
   }
   if (!game) {
-    throw new Error("无法判断这份 CSV 是原神还是星铁，请把指令写成 #抽卡归档导入 原神 或 #抽卡归档导入 星铁")
+    throw new Error("无法判断这份 CSV 是原神还是星铁，请使用 #抽卡记录管理 导入文件 原神 或 #抽卡记录管理 导入文件 星铁")
   }
   return parseTable([sheet], { ...options, gameHint: game }, "CSV")
 }

@@ -188,7 +188,7 @@ export default class miHoYoApi {
 					api: type
 				}
 			}
-			logger.error(error.toString())
+			Bot.logger.error(`[接口][${type}] 网络请求失败`)
 			return false
 		}
 		if (!response.ok) {
@@ -206,12 +206,12 @@ export default class miHoYoApi {
 				// 读不到 body 不影响判断，状态码本身已经说明问题
 			}
 			const snippet = String(raw).slice(0, 200).replace(/\s+/g, " ").trim()
-			Bot.logger.error(`[接口][${type}][${this.e.uid}] HTTP ${status} ${response.statusText} ${snippet}`)
+			Bot.logger.error(`[接口][${type}] HTTP ${status}`)
 			if (status === 429 || status === 503 || /too many requests/i.test(snippet)) {
 				return {
 					// 用一个不会和业务码撞车的负数，日志里一眼能看出是 HTTP 层
 					retcode: -1000 - status,
-					message: snippet || "Too Many Requests",
+					message: "Too Many Requests",
 					httpStatus: status,
 					api: type
 				}
@@ -220,7 +220,6 @@ export default class miHoYoApi {
 		}
 
 		let raw = await response.text();
-		// Bot.logger.mark(`[接口][${type}][${this.e.uid}] ${Date.now() - start}ms\n${raw}`)
 		// 米游社在限流 / 网关异常时会返回纯文本（Too Many Requests）或 HTML 错误页，
 		// 状态码不一定是 4xx。原来直接 JSON.parse，抛 SyntaxError 会打断整条调用链，
 		// 上层只看到「Unexpected token 'T'」，既不知道是限流也拿不到重试依据。
@@ -228,7 +227,7 @@ export default class miHoYoApi {
 		try {
 			res = JSON.parse(raw.startsWith('(') ? raw.replace(/\(|\)/g, "") : raw)
 		} catch (error) {
-			Bot.logger.error(`[接口][${type}][${this.e.uid}] 返回非 JSON（HTTP ${response.status}）：${String(raw).slice(0, 120)}`)
+			Bot.logger.error(`[接口][${type}] 返回非 JSON（HTTP ${Number(response.status)}）`)
 			return false
 		}
 		if (!res) {
@@ -236,7 +235,8 @@ export default class miHoYoApi {
 			return false
 		}
 		if (res.retcode !== 0) {
-			Bot.logger.debug(`[米游社接口][请求参数] ${url} ${JSON.stringify(param)}`)
+			const code = Number.isInteger(res.retcode) ? res.retcode : 'unknown'
+			Bot.logger.warn(`[接口][${type}] retcode:${code}`)
 		}
 		res.api = type
 		return res

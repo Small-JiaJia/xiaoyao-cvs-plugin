@@ -1747,14 +1747,14 @@ export default class user {
             }
             this.e.bindDone = true
             Bot.logger.mark(`[stoken绑定] 保存成功 qq:${this.e.user_id} 角色数:${Object.keys(allData).length}`)
-            // 绑定流程刚做完 exchange + userGameInfo，直接复用这份服务器结果记录归属信任（零额外请求）
+            // 账号一致且角色来自服务器时，复用本次结果记录授权；兜底绑定留待按需补验。
             try {
                 const groups = new Map()
                 for (const [uid, item] of Object.entries(allData)) {
                     const gameKey = gameByUid.get(uid)
                     if (!gameKey || !['gs', 'sr', 'zzz'].includes(gameKey)) continue
                     const stuid = String(item?.stuid || '')
-                    if (!stuid) continue
+                    if (!stuid || data?.retcode !== 0 || String(respAid || '') !== stuid) continue
                     if (!groups.has(stuid)) groups.set(stuid, { uids: {}, entry: item })
                     const grp = groups.get(stuid)
                     if (!grp.uids[gameKey]) grp.uids[gameKey] = []
@@ -1770,15 +1770,17 @@ export default class user {
                     })
                 }
             } catch (err) {
-                Bot.logger.warn(`[抽卡归档] 记录归属信任失败：${err?.message || err}`)
+                Bot.logger.warn('[抽卡归档] 记录账号授权失败，可在管理操作时重试')
             }
             let msg = `${uids.join('\n')}\nstoken绑定成功您可通过下列指令进行操作:`;
             msg += '\n【#米币查询】查询米游币余额'
             msg += '\n【#mys原神签到】获取米游币'
             msg += '\n【#更新抽卡记录】更新抽卡记录'
+            msg += '\n【#抽卡记录管理】查看保存情况、同步历史、导入或导出文件'
             msg += '\n【#刷新ck】刷新失效cookie'
             msg += '\n【#我的stoken】查看绑定信息'
             msg += '\n【#删除stoken】删除绑定信息'
+            msg += '\n需要补齐旧记录时，请在管理中选择「同步历史」并确认。'
             this.e.reply(msg)
         }
     }
